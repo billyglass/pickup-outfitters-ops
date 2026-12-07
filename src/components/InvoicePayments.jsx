@@ -218,7 +218,7 @@ export default function InvoicePayments({ invoice, isAdmin, userId, readOnly, on
         ))
       )}
       {summary.pendingCount > 0 && (
-        <div style={{ borderTop: '1px solid #eee', padding: '10px 0' }}>
+        <div className="pending-payments" style={{ borderTop: '1px solid #eee', padding: '10px 0' }}>
           <p className="muted" style={{ margin: '0 0 6px' }}>
             {invoiceId
               ? 'These payments could not be saved with the invoice — retry them below.'

@@ -6,6 +6,7 @@ import { customerTypeOf, ticketCustomerName, fmtDate, invoiceFromProduct, salesp
 import { normalizeVin } from './lib/csv.js'
 import { formatPhone } from './lib/phones.js'
 import { peopleRows, peopleMatchesFilter, companyMatchesFilter, primaryContact, openInvoicesSummary, sortCompaniesAlpha, sortPeopleAlpha, readCustomersViewMap, writeCustomersViewMap, getCustomersView, withCustomersView } from './lib/crm.js'
+import { readDarkModeMap, writeDarkModeMap, getDarkMode, withDarkMode } from './lib/darkMode.js'
 import Login, { SetPassword } from './components/Login.jsx'
 import CustomerForm from './components/CustomerForm.jsx'
 import CustomerNotes from './components/CustomerNotes.jsx'
@@ -248,6 +249,20 @@ export default function App() {
   function changeCustomersView(view) {
     setCustomersView(view)
     writeCustomersViewMap(withCustomersView(readCustomersViewMap(), user?.id, view))
+  }
+
+  // Dark mode (Dec 7): black background, white text — a toggle, not a
+  // permanent change, and light stays the default. Remembered per user,
+  // same localStorage map shape as the customers view above.
+  const [darkMode, setDarkMode] = useState(false)
+  useEffect(() => {
+    setDarkMode(getDarkMode(readDarkModeMap(), user?.id))
+  }, [user?.id])
+
+  function toggleDarkMode() {
+    const next = !darkMode
+    setDarkMode(next)
+    writeDarkModeMap(withDarkMode(readDarkModeMap(), user?.id, next))
   }
 
   function onAuthed(u, p) {
@@ -499,7 +514,7 @@ export default function App() {
   }
 
   return (
-    <div>
+    <div className={darkMode ? 'dark' : ''}>
       <header className="topbar">
         <div className="brand">PICKUP <span>OUTFITTERS</span></div>
         <nav>
@@ -512,6 +527,7 @@ export default function App() {
         </nav>
         <div className="user">
           <span>{profile.name} <span className={`pill ${profile.role}`}>{profile.role}</span></span>
+          <button onClick={toggleDarkMode}>{darkMode ? 'Light mode' : 'Dark mode'}</button>
           <button onClick={doSignOut}>Sign out</button>
         </div>
       </header>
@@ -776,7 +792,7 @@ export default function App() {
                     <div>
                       <h3>Contacts</h3>
                       {data.contacts.filter((c) => c.customer_id === selectedCustomer.id).map((c) => (
-                        <div key={c.id} style={c.id === highlightContactId ? { background: '#fdf0d5', padding: '2px 6px', borderRadius: 4 } : undefined}>{c.name} {c.title ? `(${c.title})` : ''} · {formatPhone(c.phone) || '—'} · {c.email || '—'}</div>
+                        <div key={c.id} className={c.id === highlightContactId ? 'contact-highlight' : undefined}>{c.name} {c.title ? `(${c.title})` : ''} · {formatPhone(c.phone) || '—'} · {c.email || '—'}</div>
                       ))}
                       {data.contacts.filter((c) => c.customer_id === selectedCustomer.id).length === 0 && <p className="muted">No contacts yet.</p>}
                     </div>
@@ -992,7 +1008,7 @@ export default function App() {
                           </tr>
                           {expanded && (
                             <tr>
-                              <td colSpan={6} style={{ background: '#fafafa' }}>
+                              <td colSpan={6} className="history-cell">
                                 <h3 style={{ marginTop: 0 }}>History — {v.year || ''} {v.make || ''} {v.model || ''} · VIN {v.vin || '—'}</h3>
                                 <h4 style={{ margin: '8px 0 4px' }}>Invoices ({vInvoices.length})</h4>
                                 {vInvoices.length === 0 && <p className="muted">No invoices tied to this vehicle yet.</p>}

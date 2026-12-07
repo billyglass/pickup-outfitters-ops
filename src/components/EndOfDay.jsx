@@ -88,8 +88,8 @@ function CostInput({ value, onSave }) {
         onBlur={(e) => { setFocused(false); commit(e.target.value) }}
         onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); commit(e.target.value); e.target.blur() } }}
       />
-      {savedFlash && <span style={{ color: '#1e7e34', fontSize: 12, marginLeft: 6 }}>Saved</span>}
-      {err && <div style={{ color: '#b3261e', fontSize: 11, marginTop: 2 }}>{err}</div>}
+      {savedFlash && <span className="paid-green" style={{ fontSize: 12, marginLeft: 6 }}>Saved</span>}
+      {err && <div className="inline-error" style={{ fontSize: 11, marginTop: 2 }}>{err}</div>}
     </span>
   )
 }

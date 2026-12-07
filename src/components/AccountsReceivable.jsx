@@ -127,9 +127,9 @@ export default function AccountsReceivable({ data, today, userId, onOpenInvoice 
                     <button type="button" onClick={() => onOpenInvoice && onOpenInvoice(inv)} style={linkStyle}>{inv.number}</button>
                   </td>
                   <td>{ticketCustomerName(inv, data.customers)}</td>
-                  <td>{inv.status === 'Paid' ? <span style={{ color: '#1e7e34', fontWeight: 700 }}>Paid</span> : displayInvoiceStatus(inv.status)}</td>
+                  <td>{inv.status === 'Paid' ? <span className="paid-green">Paid</span> : displayInvoiceStatus(inv.status)}</td>
                   <td className="num">${money(inv.total)}</td>
-                  <td className="num">{inv.status === 'Paid' && Number(inv.balance_due ?? inv.total ?? 0) === 0 ? <span style={{ color: '#1e7e34', fontWeight: 700 }}>PIF</span> : `$${money(inv.balance_due ?? inv.total ?? 0)}`}</td>
+                  <td className="num">{inv.status === 'Paid' && Number(inv.balance_due ?? inv.total ?? 0) === 0 ? <span className="paid-green">PIF</span> : `$${money(inv.balance_due ?? inv.total ?? 0)}`}</td>
                   <td className="nowrap">{fmtDate(inv.due_date)}</td>
                 </tr>
               ))}

@@ -346,14 +346,14 @@ export default function Invoices({ data, user, profile, isAdmin, settings, onRel
                     issued date and the Overdue count in the header, not a
                     per-invoice due date. The Overdue pill lives in this
                     cell, so it goes away for Sales along with the column. */}
-                {isAdmin && <td className="nowrap">{fmtDate(inv.due_date)}{overdue && <div className="pill" style={{ background: '#fdecea', color: '#b3261e' }}>Overdue</div>}</td>}
+                {isAdmin && <td className="nowrap">{fmtDate(inv.due_date)}{overdue && <div className="pill overdue-pill">Overdue</div>}</td>}
                 <td className="nowrap">{namesOf(inv)}</td>
-                <td className="nowrap">{inv.status === 'Paid' ? <span style={{ color: '#1e7e34', fontWeight: 700 }}>Paid</span> : displayInvoiceStatus(inv.status)}{inv.accounting_period_closed ? ' · closed' : ''}{depositDue && <div><span className="flag-pill">Deposit due</span></div>}</td>
+                <td className="nowrap">{inv.status === 'Paid' ? <span className="paid-green">Paid</span> : displayInvoiceStatus(inv.status)}{inv.accounting_period_closed ? ' · closed' : ''}{depositDue && <div><span className="flag-pill">Deposit due</span></div>}</td>
                 <td className="num">${money(inv.total)}</td>
                 {/* Paid in full (Nov 25): the balance is $0 — show green PIF
                     instead of $0.00. An overpaid invoice (negative balance)
                     still shows the amount, so the credit isn't hidden. */}
-                <td className="num">{inv.status === 'Paid' && Number(inv.balance_due ?? inv.total ?? 0) === 0 ? <span style={{ color: '#1e7e34', fontWeight: 700 }}>PIF</span> : `$${money(inv.balance_due ?? inv.total ?? 0)}`}</td>
+                <td className="num">{inv.status === 'Paid' && Number(inv.balance_due ?? inv.total ?? 0) === 0 ? <span className="paid-green">PIF</span> : `$${money(inv.balance_due ?? inv.total ?? 0)}`}</td>
                 <td>
                   <div className="row actions invoice-actions">
                     <button className="btn secondary small" onClick={() => setPrinting(inv)}>View</button>

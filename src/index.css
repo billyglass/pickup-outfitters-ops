@@ -120,6 +120,14 @@ tr:hover td { background: #fafafa; }
 .saved.saved-ok { color: var(--green); }
 .saved.unsaved { color: var(--amber); }
 .saved.saving { color: var(--grey-700); }
+/* Paid / PIF green, Overdue pill, inline error, contact spotlight, and
+   vehicle-history cell — colors live here (not inline) so dark mode can
+   lighten them. Light values match what the inline styles used to be. */
+.paid-green { color: #1e7e34; font-weight: 700; }
+.overdue-pill { background: #fdecea; color: #b3261e; }
+.inline-error { color: #b3261e; }
+.contact-highlight { background: #fdf0d5; padding: 2px 6px; border-radius: 4px; }
+.history-cell { background: #fafafa; }
 .error { background: #fdecea; color: var(--red); border: 1px solid #f5c6cb; padding: 10px 12px; border-radius: 6px; margin: 12px 0; }
 .warn { background: #fff3cd; color: #664d03; border: 1px solid #ffecb5; padding: 10px 12px; border-radius: 6px; margin: 12px 0; }
 /* Customer flag — amber banner, impossible to miss when you open the
@@ -387,4 +395,132 @@ tr:hover td { background: #fafafa; }
   /* Buttons: back to the app's orange primary (Nov 25 follow-up) — the
      dashboard no longer overrides them, so the base .btn rules apply. */
   .dashboard input:focus, .dashboard select:focus, .dashboard textarea:focus { outline-color: #161616; border-color: #161616; }
+}
+
+/* --- Dark mode / night mode (Dec 7): black background, white text. ---
+   A TOGGLE, not a permanent change — light stays the default, and the
+   `dark` class on the app's outer div (App.jsx) is the only switch.
+   The whole block lives inside @media screen, so the printed ticket
+   (the approved B&W document) can never pick up a dark rule. Only
+   colors, backgrounds, borders, and shadows change here — no margins,
+   padding, sizes, display, or layout. (The one exception is
+   min-height: 100vh on .dark itself: it only extends the dark page
+   background to the bottom of the viewport on short pages; it moves
+   and resizes no content.)
+   Two variables are deliberately NOT redefined: --black stays #1a1a1a
+   because the topbar's background uses it (the topbar is already
+   black), and --orange stays #f26a1b (primary buttons, bars). The
+   topbar's text color is re-set to #fff below because it uses
+   var(--white), which dark mode turns dark. */
+@media screen {
+  .dark {
+    --grey-100: #121212;
+    --white: #1e1e1e;
+    --grey-300: #3a3a3a;
+    --grey-700: #b0b0b0;
+    --green: #66bb6a;
+    --amber: #e0a800;
+    --red: #ff8a80;
+    --orange-dark: #ff9a5c;
+    background: #121212;
+    color: #f2f2f2;
+    min-height: 100vh;
+  }
+  /* Form fields: light text on the dark card background, dimmer
+     placeholder. Select options render natively; the select itself
+     follows the same colors. */
+  .dark input, .dark select, .dark textarea { color: #f2f2f2; }
+  .dark input::placeholder, .dark textarea::placeholder { color: #888; }
+  /* Topbar: already black — keep it black, keep its text white (its
+     color rule uses var(--white), which is dark in dark mode). */
+  .dark .topbar { color: #fff; }
+  /* Secondary (outlined) buttons: their background is hardcoded #fff
+     and their text is var(--black) — both need an explicit dark value. */
+  .dark .btn.secondary { background: #2a2a2a; color: #f2f2f2; }
+  .dark button.stat:hover { border-color: #666; background: #2a2a2a; }
+  .dark tr:hover td { background: #2a2a2a; }
+  /* Tables: zebra tint, header tint, and row borders go dark. */
+  .dark table:not(.print-lines):not(.print-meta):not(.print-totals) tbody tr:nth-child(even) td { background: #262626; }
+  .dark table:not(.print-lines):not(.print-meta):not(.print-totals) th, .dark table:not(.print-lines):not(.print-meta):not(.print-totals) td { border-bottom-color: #333; }
+  .dark table:not(.print-lines):not(.print-meta):not(.print-totals) thead th { background: #242424; }
+  .dark th, .dark td { border-bottom-color: #333; }
+  /* Div list rows: same alternating tint as the tables. */
+  .dark .result-row:nth-of-type(even), .dark .zebra-row:nth-of-type(even) { background: #262626; }
+  .dark .result-row + .result-row { border-top-color: #333; }
+  .dark .metric-row { border-top-color: #333; }
+  /* The 1px #eee divider lines are inline styles (CustomerNotes,
+     ProductNotes, InvoicePayments, SalesDashboard, dashboard rows,
+     CustomerForm contact rows) — only !important beats an inline
+     style, and only the COLOR is overridden here. */
+  .dark .zebra-row, .dark .form-grid, .dark .pending-payments { border-top-color: #333 !important; }
+  /* Combobox dropdown. */
+  .dark .combo-list { background: #262626; box-shadow: 0 6px 20px rgba(0,0,0,.5); }
+  .dark .combo-item { border-bottom-color: #333; }
+  .dark .combo-item.active { background: #3a2a1a; }
+  /* Pills, flags, banners, and status boxes — amber / red / green
+     families kept, darkened so they read on black. */
+  .dark .pill { background: #333; }
+  .dark .pill.admin { background: #4a2c14; color: #ffb27a; }
+  .dark .pill.sales { background: #16324a; color: #90caf9; }
+  .dark .flag-banner { background: #3a2f00; color: #ffd54f; border-color: #8a6d00; }
+  .dark .flag-pill { background: #4a3600; color: #ffd54f; border-color: #8a6d00; }
+  .dark .banner { background: #3a2f00; color: #ffd54f; border-bottom-color: #8a6d00; }
+  .dark .warn { background: #3a2f00; color: #ffd54f; border-color: #8a6d00; }
+  .dark .error { background: #3d1512; border-color: #6e2b25; }
+  .dark .success { background: #12291a; border-color: #2e5c38; }
+  .dark .danger-zone { border-top-color: #5c2a26; }
+  .dark .paid-green { color: #66bb6a; }
+  .dark .overdue-pill { background: #4a1a15; color: #ff9d9d; }
+  .dark .inline-error { color: #ff8a80; }
+  .dark .contact-highlight { background: #3d3200; }
+  .dark .history-cell { background: #262626; }
+  /* Ticket form: the warm tint and sage line items go dark, keeping
+     the same stepped contrast (form darkest, sections one step up,
+     fields one step up from that). */
+  .dark .ticket-form { background: #1a1a1a; border-color: #333; }
+  .dark .ticket-form input, .dark .ticket-form select, .dark .ticket-form textarea { background: #262626; }
+  .dark .ticket-section { background: #1e1e1e; border-color: #3a3a3a; box-shadow: 0 1px 4px rgba(0, 0, 0, 0.4); }
+  .dark .ticket-section > h3 { background: #2c2c2c; border-bottom-color: #3a3a3a; color: #f2f2f2; }
+  .dark .ticket-section.line-items-section > h3 { background: #263026; border-bottom-color: #3a4a3a; color: #a8c8a0; }
+  .dark .ticket-form .line-card { background: #232b22; border-color: #3a4a3a; }
+  .dark .ticket-form .line-card.line-alt { background: #2b3a2a; }
+  .dark .ticket-form .line-num { color: #a8c8a0; }
+  .dark .ticket-section.totals-section table tr:last-child td { border-top-color: #555; }
+  /* Customer profile: same warm-to-dark treatment as the ticket form. */
+  .dark .profile-wrap { background: #1a1a1a; border-color: #333; }
+  /* Search results: white cards + warm heading bands go dark. */
+  .dark .result-group { background: #1e1e1e; border-color: #333; }
+  .dark .result-group > h3 { background: #2c2c2c; border-bottom-color: #3a3a3a; color: #f2f2f2; }
+  .dark .result-meta { color: #b0b0b0; }
+  /* Photo gallery. */
+  .dark .photo-item { border-color: #333; background: #1e1e1e; }
+  .dark .photo-missing { color: #888; background: #262626; }
+  /* Admin metric bars: the track goes dark, the orange bars stay. */
+  .dark .metric-track { background: #333; }
+  /* Shop chat: other people's bubbles go dark gray with white text;
+     own blue bubbles stay blue; day separators and names lighten. */
+  .dark .chat-day { color: #999; }
+  .dark .chat-name { color: #aaa; }
+  .dark .chat-msg:not(.mine) .chat-bubble { background: #3a3a3c; color: #f2f2f2; }
+  .dark .chat-time { color: #888; }
+  /* Dashboard (Nov 25 restyle): the near-black section headers are
+     already dark, so they get a slightly lighter dark with a visible
+     edge instead of going light; the near-black headings and values go
+     white, the gray micro-labels lighten, and the black focus ring
+     becomes orange so it is visible on black. */
+  .dark .dashboard h1, .dark .dashboard h2 { color: #f2f2f2; }
+  .dark .dashboard .muted { color: #9ca3af; }
+  .dark .dashboard .card { border-color: #333; box-shadow: 0 1px 2px rgba(0, 0, 0, 0.4); }
+  .dark .dashboard .stat { border-color: #333; }
+  .dark .dashboard .stat .num { color: #f2f2f2; }
+  .dark .dashboard .stat .label { color: #9ca3af; }
+  .dark .dashboard button.stat:hover { border-color: #666; background: #2a2a2a; }
+  .dark .dashboard .ticket-section { border-color: #333; box-shadow: 0 1px 2px rgba(0, 0, 0, 0.4); }
+  .dark .dashboard .ticket-section > h3 { background: #262626; color: #fff; border-bottom-color: #333; }
+  .dark .dashboard .metric-row { border-top-color: #333; }
+  .dark .dashboard .metric-track { background: #333; }
+  .dark .dashboard .metric-value { color: #f2f2f2; }
+  .dark .dashboard .metric-sub, .dark .dashboard .month-value, .dark .dashboard .month-label { color: #9ca3af; }
+  .dark .dashboard .metric-link { color: #f2f2f2; }
+  .dark .dashboard input:focus, .dark .dashboard select:focus, .dark .dashboard textarea:focus { outline-color: var(--orange); border-color: var(--orange); }
 }
