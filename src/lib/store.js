@@ -4,6 +4,7 @@ import { computeTotals, cleanLinePayload, lineTotal, roundCents, invoiceDatesOnS
 import { titleCaseName } from './names.js'
 import { formatPhone, phoneMatches } from './phones.js'
 import { unclosedAddedDays } from './endOfDay.js'
+import { deriveBillBalance } from './ap.js'
 
 // Data layer. Two backends behind one API (same pattern as the tracker):
 //   - Supabase (when env vars are set): shared Postgres, RLS enforced.
@@ -17,6 +18,9 @@ const LS_CHAT_SEEN = 'po_ops_chat_seen_v1'
 const LS_INVOICE_PAYMENTS = 'po_ops_invoice_payments_v1'
 const LS_EOD_ADDED = 'po_ops_eod_added_v1'
 const LS_EOD_CLOSES = 'po_ops_eod_closes_v1'
+const LS_VENDORS = 'po_ops_vendors_v1'
+const LS_VENDOR_BILLS = 'po_ops_vendor_bills_v1'
+const LS_BILL_PAYMENTS = 'po_ops_bill_payments_v1'
 const LS_VEHICLES = 'po_ops_vehicles_v1'
 
 export class VersionConflict extends Error {
@@ -688,13 +692,16 @@ function localSetInvoiceCost(invoiceId, cost) {
 // friendly "not ready yet" error the End of day tab catches, so an add
 // still works in-memory for the moment instead of crashing the page.
 const EOD_NOT_READY = "End-of-day saving isn't ready yet — the update is still deploying."
+const AP_NOT_READY = "Payables isn't ready yet — the update is still deploying."
 function isNotReadyError(err) {
   if (!err) return false
-  if (err.code === 'PGRST204' || err.code === '42P01') return true
+  // PGRST204 unknown column, 42P01 undefined table, 42703 undefined
+  // column — all mean the matching migration has not run yet.
+  if (err.code === 'PGRST204' || err.code === '42P01' || err.code === '42703') return true
   return /could not find the table/i.test(err.message || '')
 }
-function notReadyError() {
-  const e = new Error(EOD_NOT_READY)
+function notReadyError(message = EOD_NOT_READY) {
+  const e = new Error(message)
   e.notReady = true
   return e
 }
@@ -2013,6 +2020,437 @@ function localDeletePayment(paymentId, isAdmin) {
   return { invoice }
 }
 
+// --- Accounts payable (Phase 3, Dec 21) -----------------------------------
+// Vendor bills: the mirror image of invoice payments. A bill takes as
+// many partial payments as the shop makes; balance_due and status are
+// derived from the payments (deriveBillBalance) — Void is never touched
+// by that logic. Admin-only end to end: the tab is Admin-gated and RLS
+// requires is_admin() on every operation. AP data loads on demand
+// inside the Payables tab (never in sbLoad), so until migration 027
+// runs live only that tab shows the not-ready message.
+function vendorFields(vendor) {
+  const text = (v) => (v || '').trim() || null
+  return {
+    company: (vendor.company || '').trim(),
+    contact_name: text(vendor.contact_name),
+    phone: text(vendor.phone),
+    email: text(vendor.email),
+    street: text(vendor.street),
+    city: text(vendor.city),
+    state: text(vendor.state),
+    zip: text(vendor.zip),
+    payment_terms: vendor.payment_terms || 'Net 30',
+    tax_id: text(vendor.tax_id),
+    is_1099: !!vendor.is_1099,
+    notes: text(vendor.notes),
+    active: vendor.active !== false,
+  }
+}
+
+function billFields(bill) {
+  return {
+    vendor_id: bill.vendor_id,
+    bill_number: (bill.bill_number || '').trim() || null,
+    bill_date: bill.bill_date,
+    due_date: bill.due_date || null,
+    amount: roundCents(Number(bill.amount) || 0),
+    category: (bill.category || '').trim() || null,
+    memo: (bill.memo || '').trim() || null,
+  }
+}
+
+function validateBill(bill) {
+  if (!bill.vendor_id) throw new Error('Pick a vendor for this bill.')
+  if (!bill.bill_date) throw new Error('Enter the bill date.')
+  if (!(roundCents(Number(bill.amount) || 0) > 0)) throw new Error('Enter a bill amount greater than $0.')
+}
+
+async function sbListVendors() {
+  try {
+    const { data, error } = await supabase.from('vendors').select('*')
+    if (error) throw error
+    // Sorted here, not in the query: pre-migration the scaffolding table
+    // has `name` instead of `company`, and ordering by a missing column
+    // would error the whole tab instead of loading empty.
+    return (data || []).sort((a, b) => String(a.company || a.name || '').localeCompare(String(b.company || b.name || '')))
+  } catch (err) {
+    if (isNotReadyError(err)) throw notReadyError(AP_NOT_READY)
+    throw err
+  }
+}
+
+async function sbSaveVendor(vendor) {
+  const fields = vendorFields(vendor)
+  if (!fields.company) throw new Error('Enter the vendor name.')
+  try {
+    if (vendor.id) {
+      const { data: current, error: curErr } = await supabase
+        .from('vendors').select('version').eq('id', vendor.id).single()
+      if (curErr) throw curErr
+      if (current.version !== vendor.version) {
+        throw new VersionConflict(
+          `This vendor was changed by someone else (version ${current.version}, you had ${vendor.version}). Reload and re-apply your changes.`
+        )
+      }
+      const { data, error } = await supabase
+        .from('vendors').update(fields)
+        .eq('id', vendor.id).eq('version', vendor.version)
+        .select().single()
+      if (error) throw error
+      if (!data) throw new VersionConflict('Save conflict — this vendor changed since you opened it.')
+      return data
+    }
+    const { data, error } = await supabase.from('vendors').insert(fields).select().single()
+    if (error) throw error
+    return data
+  } catch (err) {
+    if (isNotReadyError(err)) throw notReadyError(AP_NOT_READY)
+    throw err
+  }
+}
+
+async function sbDeleteVendor(id) {
+  try {
+    const { data: bills, error: billErr } = await supabase
+      .from('vendor_bills').select('id').eq('vendor_id', id).limit(1)
+    if (billErr) throw billErr
+    if (bills?.length) {
+      throw new Error('This vendor has bills on file — deactivate the vendor instead of deleting, so the bill history stays intact.')
+    }
+    const { error } = await supabase.from('vendors').delete().eq('id', id)
+    if (error) throw error
+  } catch (err) {
+    if (isNotReadyError(err)) throw notReadyError(AP_NOT_READY)
+    throw err
+  }
+}
+
+async function sbListBills() {
+  try {
+    const { data, error } = await supabase.from('vendor_bills').select('*')
+    if (error) throw error
+    return data || []
+  } catch (err) {
+    if (isNotReadyError(err)) throw notReadyError(AP_NOT_READY)
+    throw err
+  }
+}
+
+// Re-read the bill + its payments and write back the derived balance
+// and status. Returns the updated bill row.
+async function sbRecomputeBillBalance(billId) {
+  const { data: bill, error: billErr } = await supabase
+    .from('vendor_bills')
+    .select('id, amount, status, balance_due')
+    .eq('id', billId)
+    .single()
+  if (billErr) throw billErr
+  const { data: pays, error: payErr } = await supabase
+    .from('bill_payments')
+    .select('amount')
+    .eq('bill_id', billId)
+  if (payErr) throw payErr
+  const paid = roundCents((pays || []).reduce((s, p) => s + (Number(p.amount) || 0), 0))
+  const derived = deriveBillBalance(bill.amount, paid, bill.status)
+  const { data: updated, error: updErr } = await supabase
+    .from('vendor_bills')
+    .update({ balance_due: derived.balanceDue, status: derived.status })
+    .eq('id', billId)
+    .select()
+    .single()
+  if (updErr) throw updErr
+  return updated
+}
+
+async function sbSaveBill(bill, userId) {
+  validateBill(bill)
+  const fields = billFields(bill)
+  try {
+    if (bill.id) {
+      const { data: current, error: curErr } = await supabase
+        .from('vendor_bills').select('version').eq('id', bill.id).single()
+      if (curErr) throw curErr
+      if (current.version !== bill.version) {
+        throw new VersionConflict(
+          `This bill was changed by someone else (version ${current.version}, you had ${bill.version}). Reload and re-apply your changes.`
+        )
+      }
+      // Status and balance are derived, never written from the form —
+      // editing the amount re-derives them from the payments below.
+      const { data, error } = await supabase
+        .from('vendor_bills').update(fields)
+        .eq('id', bill.id).eq('version', bill.version)
+        .select().single()
+      if (error) throw error
+      if (!data) throw new VersionConflict('Save conflict — this bill changed since you opened it.')
+      return await sbRecomputeBillBalance(bill.id)
+    }
+    const { data, error } = await supabase
+      .from('vendor_bills')
+      .insert({ ...fields, status: 'Open', balance_due: fields.amount, created_by: userId || null })
+      .select().single()
+    if (error) throw error
+    return data
+  } catch (err) {
+    if (isNotReadyError(err)) throw notReadyError(AP_NOT_READY)
+    throw err
+  }
+}
+
+async function sbVoidBill(bill, userId) {
+  try {
+    const { data: current, error: curErr } = await supabase
+      .from('vendor_bills').select('status, version').eq('id', bill.id).single()
+    if (curErr) throw curErr
+    if (current.status === 'Void') throw new Error('This bill is already void.')
+    if (current.version !== bill.version) {
+      throw new VersionConflict(
+        `This bill was changed by someone else (version ${current.version}, you had ${bill.version}). Reload and try again.`
+      )
+    }
+    const { data, error } = await supabase
+      .from('vendor_bills').update({ status: 'Void' })
+      .eq('id', bill.id).eq('version', bill.version)
+      .select().single()
+    if (error) throw error
+    if (!data) throw new VersionConflict('Void conflict — this bill changed since you opened it.')
+    return data
+  } catch (err) {
+    if (isNotReadyError(err)) throw notReadyError(AP_NOT_READY)
+    throw err
+  }
+}
+
+async function sbDeleteBill(id) {
+  try {
+    const { data: pays, error: payErr } = await supabase
+      .from('bill_payments').select('id').eq('bill_id', id).limit(1)
+    if (payErr) throw payErr
+    if (pays?.length) {
+      throw new Error('This bill has payments recorded — void it instead of deleting, so the payment history stays intact.')
+    }
+    const { error } = await supabase.from('vendor_bills').delete().eq('id', id)
+    if (error) throw error
+  } catch (err) {
+    if (isNotReadyError(err)) throw notReadyError(AP_NOT_READY)
+    throw err
+  }
+}
+
+async function sbListBillPayments(billId) {
+  try {
+    const { data, error } = await supabase
+      .from('bill_payments')
+      .select('*')
+      .eq('bill_id', billId)
+      .order('payment_date', { ascending: false })
+      .order('created_at', { ascending: false })
+    if (error) throw error
+    return data || []
+  } catch (err) {
+    if (isNotReadyError(err)) throw notReadyError(AP_NOT_READY)
+    throw err
+  }
+}
+
+// Every bill payment in the system — the Payables tab loads them once
+// for vendor history (paid-this-year / 1099) instead of querying per
+// vendor. Admin-only tab, Admin-only table.
+async function sbListAllBillPayments() {
+  try {
+    const { data, error } = await supabase
+      .from('bill_payments')
+      .select('*')
+      .order('payment_date', { ascending: false })
+      .order('created_at', { ascending: false })
+    if (error) throw error
+    return data || []
+  } catch (err) {
+    if (isNotReadyError(err)) throw notReadyError(AP_NOT_READY)
+    throw err
+  }
+}
+
+async function sbRecordBillPayment(billId, fields, userId) {
+  const amount = roundCents(Number(fields?.amount) || 0)
+  if (!(amount > 0)) throw new Error('Enter a payment amount greater than $0.')
+  try {
+    const { data: bill, error: billErr } = await supabase
+      .from('vendor_bills').select('status').eq('id', billId).single()
+    if (billErr) throw billErr
+    if (bill.status === 'Void') throw new Error('This bill is void — payments cannot be recorded on it.')
+    const { data, error } = await supabase
+      .from('bill_payments')
+      .insert({
+        bill_id: billId,
+        amount,
+        payment_date: fields.payment_date || todayStr(),
+        method: fields.method || 'Check',
+        reference: (fields.reference || '').trim() || null,
+        note: (fields.note || '').trim() || null,
+        recorded_by: userId || null,
+      })
+      .select()
+      .single()
+    if (error) throw error
+    const updated = await sbRecomputeBillBalance(billId)
+    return { payment: data, bill: updated }
+  } catch (err) {
+    if (isNotReadyError(err)) throw notReadyError(AP_NOT_READY)
+    throw err
+  }
+}
+
+async function sbDeleteBillPayment(paymentId, billId) {
+  try {
+    const { error } = await supabase.from('bill_payments').delete().eq('id', paymentId)
+    if (error) throw error
+    const bill = await sbRecomputeBillBalance(billId)
+    return { bill }
+  } catch (err) {
+    if (isNotReadyError(err)) throw notReadyError(AP_NOT_READY)
+    throw err
+  }
+}
+
+// --- AP local mirrors -------------------------------------------------------
+function localListVendors() {
+  return lsRead(LS_VENDORS, [])
+    .sort((a, b) => String(a.company || '').localeCompare(String(b.company || '')))
+}
+
+function localSaveVendor(vendor) {
+  const fields = vendorFields(vendor)
+  if (!fields.company) throw new Error('Enter the vendor name.')
+  const rows = lsRead(LS_VENDORS, [])
+  const now = new Date().toISOString()
+  if (vendor.id) {
+    const idx = rows.findIndex((r) => r.id === vendor.id)
+    if (idx < 0) throw new Error('Vendor not found.')
+    if (rows[idx].version !== vendor.version) {
+      throw new VersionConflict('This vendor was changed by someone else. Reload and re-apply your changes.')
+    }
+    rows[idx] = { ...rows[idx], ...fields, version: (rows[idx].version || 1) + 1, updated_at: now }
+    lsWrite(LS_VENDORS, rows)
+    return rows[idx]
+  }
+  const created = { id: uid(), ...fields, version: 1, created_at: now, updated_at: now }
+  lsWrite(LS_VENDORS, [...rows, created])
+  return created
+}
+
+function localDeleteVendor(id) {
+  if (lsRead(LS_VENDOR_BILLS, []).some((b) => b.vendor_id === id)) {
+    throw new Error('This vendor has bills on file — deactivate the vendor instead of deleting, so the bill history stays intact.')
+  }
+  lsWrite(LS_VENDORS, lsRead(LS_VENDORS, []).filter((r) => r.id !== id))
+}
+
+function localListBills() {
+  return lsRead(LS_VENDOR_BILLS, [])
+}
+
+function localRecomputeBillBalance(billId) {
+  const rows = lsRead(LS_VENDOR_BILLS, [])
+  const idx = rows.findIndex((r) => r.id === billId)
+  if (idx < 0) throw new Error('Bill not found.')
+  const bill = rows[idx]
+  const paid = roundCents(localListBillPayments(billId).reduce((s, p) => s + (Number(p.amount) || 0), 0))
+  const derived = deriveBillBalance(bill.amount, paid, bill.status)
+  const next = { ...bill, balance_due: derived.balanceDue, status: derived.status, version: (bill.version || 1) + 1, updated_at: new Date().toISOString() }
+  rows[idx] = next
+  lsWrite(LS_VENDOR_BILLS, rows)
+  return next
+}
+
+function localSaveBill(bill, userId) {
+  validateBill(bill)
+  const fields = billFields(bill)
+  const rows = lsRead(LS_VENDOR_BILLS, [])
+  const now = new Date().toISOString()
+  if (bill.id) {
+    const idx = rows.findIndex((r) => r.id === bill.id)
+    if (idx < 0) throw new Error('Bill not found.')
+    if (rows[idx].version !== bill.version) {
+      throw new VersionConflict('This bill was changed by someone else. Reload and re-apply your changes.')
+    }
+    rows[idx] = { ...rows[idx], ...fields, version: (rows[idx].version || 1) + 1, updated_at: now }
+    lsWrite(LS_VENDOR_BILLS, rows)
+    return localRecomputeBillBalance(bill.id)
+  }
+  const created = {
+    id: uid(), ...fields, status: 'Open', balance_due: fields.amount,
+    created_by: userId || null, version: 1, created_at: now, updated_at: now,
+  }
+  lsWrite(LS_VENDOR_BILLS, [...rows, created])
+  return created
+}
+
+function localVoidBill(bill, userId) {
+  const rows = lsRead(LS_VENDOR_BILLS, [])
+  const idx = rows.findIndex((r) => r.id === bill.id)
+  if (idx < 0) throw new Error('Bill not found.')
+  if (rows[idx].status === 'Void') throw new Error('This bill is already void.')
+  if (rows[idx].version !== bill.version) {
+    throw new VersionConflict('This bill was changed by someone else. Reload and try again.')
+  }
+  rows[idx] = { ...rows[idx], status: 'Void', version: (rows[idx].version || 1) + 1, updated_at: new Date().toISOString() }
+  lsWrite(LS_VENDOR_BILLS, rows)
+  return rows[idx]
+}
+
+function localDeleteBill(id) {
+  if (lsRead(LS_BILL_PAYMENTS, []).some((p) => p.bill_id === id)) {
+    throw new Error('This bill has payments recorded — void it instead of deleting, so the payment history stays intact.')
+  }
+  lsWrite(LS_VENDOR_BILLS, lsRead(LS_VENDOR_BILLS, []).filter((r) => r.id !== id))
+}
+
+function localListBillPayments(billId) {
+  return lsRead(LS_BILL_PAYMENTS, [])
+    .filter((p) => p.bill_id === billId)
+    .sort((a, b) =>
+      String(b.payment_date || '').localeCompare(String(a.payment_date || '')) ||
+      String(b.created_at || '').localeCompare(String(a.created_at || ''))
+    )
+}
+
+function localListAllBillPayments() {
+  return lsRead(LS_BILL_PAYMENTS, [])
+    .sort((a, b) =>
+      String(b.payment_date || '').localeCompare(String(a.payment_date || '')) ||
+      String(b.created_at || '').localeCompare(String(a.created_at || ''))
+    )
+}
+
+function localRecordBillPayment(billId, fields, userId) {
+  const amount = roundCents(Number(fields?.amount) || 0)
+  if (!(amount > 0)) throw new Error('Enter a payment amount greater than $0.')
+  const bill = lsRead(LS_VENDOR_BILLS, []).find((b) => b.id === billId)
+  if (!bill) throw new Error('Bill not found.')
+  if (bill.status === 'Void') throw new Error('This bill is void — payments cannot be recorded on it.')
+  const payment = {
+    id: uid(),
+    bill_id: billId,
+    amount,
+    payment_date: fields.payment_date || todayStr(),
+    method: fields.method || 'Check',
+    reference: (fields.reference || '').trim() || null,
+    note: (fields.note || '').trim() || null,
+    recorded_by: userId || null,
+    created_at: new Date().toISOString(),
+  }
+  lsWrite(LS_BILL_PAYMENTS, [payment, ...lsRead(LS_BILL_PAYMENTS, [])])
+  const updated = localRecomputeBillBalance(billId)
+  return { payment, bill: updated }
+}
+
+function localDeleteBillPayment(paymentId, billId) {
+  lsWrite(LS_BILL_PAYMENTS, lsRead(LS_BILL_PAYMENTS, []).filter((p) => p.id !== paymentId))
+  const bill = localRecomputeBillBalance(billId)
+  return { bill }
+}
+
 export const store = {
   configured: supabaseConfigured,
 
@@ -2501,5 +2939,65 @@ export const store = {
       created.push(data)
     }
     return created
+  },
+
+  // --- Accounts payable (Phase 3, Dec 21) ---
+  // Admin-only: the tab is Admin-gated and RLS requires is_admin().
+  // Loaded on demand by the Payables tab, never in load().
+  async listVendors() {
+    if (!supabaseConfigured) return localListVendors()
+    return sbListVendors()
+  },
+
+  async saveVendor(vendor) {
+    if (!supabaseConfigured) return localSaveVendor(vendor)
+    return sbSaveVendor(vendor)
+  },
+
+  // Refused when the vendor has any bills — deactivate instead.
+  async deleteVendor(id) {
+    if (!supabaseConfigured) return localDeleteVendor(id)
+    return sbDeleteVendor(id)
+  },
+
+  async listBills() {
+    if (!supabaseConfigured) return localListBills()
+    return sbListBills()
+  },
+
+  async saveBill(bill, userId) {
+    if (!supabaseConfigured) return localSaveBill(bill, userId)
+    return sbSaveBill(bill, userId)
+  },
+
+  async voidBill(bill, userId) {
+    if (!supabaseConfigured) return localVoidBill(bill, userId)
+    return sbVoidBill(bill, userId)
+  },
+
+  // Refused when the bill has any payments — void instead.
+  async deleteBill(id) {
+    if (!supabaseConfigured) return localDeleteBill(id)
+    return sbDeleteBill(id)
+  },
+
+  async listBillPayments(billId) {
+    if (!supabaseConfigured) return localListBillPayments(billId)
+    return sbListBillPayments(billId)
+  },
+
+  async listAllBillPayments() {
+    if (!supabaseConfigured) return localListAllBillPayments()
+    return sbListAllBillPayments()
+  },
+
+  async recordBillPayment(billId, payment, userId) {
+    if (!supabaseConfigured) return localRecordBillPayment(billId, payment, userId)
+    return sbRecordBillPayment(billId, payment, userId)
+  },
+
+  async deleteBillPayment(paymentId, billId) {
+    if (!supabaseConfigured) return localDeleteBillPayment(paymentId, billId)
+    return sbDeleteBillPayment(paymentId, billId)
   },
 }

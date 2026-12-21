@@ -463,8 +463,11 @@ create index if not exists invoice_payments_invoice_idx
   on public.invoice_payments (invoice_id, payment_date);
 
 -- ---------------------------------------------------------------------------
--- payments / payment_allocations / vendors / vendor_bills / vendor_payments
--- (Phase 3 scaffolding — Admin-only tables, see RLS below.)
+-- payments / payment_allocations (Phase 3 scaffolding — Admin-only
+-- tables, see RLS below.) vendors / vendor_bills / bill_payments are
+-- Accounts Payable, built Dec 21, 2026 (migration 027 reshaped the
+-- Phase 1 scaffolding tables of the same names in place) — Admin-only
+-- end to end, every policy requires is_admin().
 -- ---------------------------------------------------------------------------
 create table if not exists public.payments (
   id uuid primary key default gen_random_uuid(),
@@ -494,12 +497,19 @@ create index if not exists payment_allocations_invoice_idx
 
 create table if not exists public.vendors (
   id uuid primary key default gen_random_uuid(),
-  name text not null,
+  company text not null,
   contact_name text,
   phone text,
   email text,
-  payment_terms text,
+  street text,
+  city text,
+  state text,
+  zip text,
+  payment_terms text not null default 'Net 30',
+  tax_id text,
+  is_1099 boolean not null default false,
   notes text,
+  active boolean not null default true,
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now(),
   version integer not null default 1
@@ -508,32 +518,36 @@ create table if not exists public.vendors (
 create table if not exists public.vendor_bills (
   id uuid primary key default gen_random_uuid(),
   vendor_id uuid not null references public.vendors (id),
-  vendor_invoice_number text,
-  bill_date date,
+  bill_number text,
+  bill_date date not null,
   due_date date,
+  amount numeric(12,2) not null,
+  balance_due numeric(12,2) not null,
   category text,
-  amount numeric(12,2) not null default 0,
-  balance_due numeric(12,2) not null default 0,
-  status text not null default 'Unpaid'
-    check (status in ('Unpaid', 'Partially Paid', 'Paid', 'Overdue')),
-  notes text,
-  created_by uuid references auth.users (id),
+  memo text,
+  status text not null default 'Open'
+    check (status in ('Open', 'Partially Paid', 'Paid', 'Void')),
+  created_by uuid,
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now(),
   version integer not null default 1
 );
 create index if not exists vendor_bills_vendor_idx on public.vendor_bills (vendor_id);
+create index if not exists vendor_bills_status_idx on public.vendor_bills (status);
+create index if not exists vendor_bills_due_date_idx on public.vendor_bills (due_date);
 
-create table if not exists public.vendor_payments (
+create table if not exists public.bill_payments (
   id uuid primary key default gen_random_uuid(),
-  vendor_bill_id uuid not null references public.vendor_bills (id) on delete cascade,
-  payment_date date not null,
+  bill_id uuid not null references public.vendor_bills (id) on delete cascade,
   amount numeric(12,2) not null,
+  payment_date date not null,
   method text,
   reference text,
-  created_by uuid references auth.users (id),
+  note text,
+  recorded_by uuid,
   created_at timestamptz not null default now()
 );
+create index if not exists bill_payments_bill_idx on public.bill_payments (bill_id);
 
 -- ---------------------------------------------------------------------------
 -- installer_job_links — Phase 5 scaffolding. Links by permanent UUIDs,
@@ -747,11 +761,12 @@ begin
 end;
 $$;
 
--- Audit customers, vehicles, quotes, invoices (insert + update + delete).
+-- Audit customers, vehicles, quotes, invoices (insert + update + delete),
+-- plus the AP money tables (migration 027).
 do $$
 declare t text;
 begin
-  for t in select unnest(array['customers','vehicles','quotes','invoices','invoice_payments']) loop
+  for t in select unnest(array['customers','vehicles','quotes','invoices','invoice_payments','vendors','vendor_bills','bill_payments']) loop
     execute format(
       'drop trigger if exists z_audit_log on public.%I; ' ||
       'create trigger z_audit_log after insert or update or delete on public.%I ' ||
@@ -925,7 +940,7 @@ alter table public.payments enable row level security;
 alter table public.payment_allocations enable row level security;
 alter table public.vendors enable row level security;
 alter table public.vendor_bills enable row level security;
-alter table public.vendor_payments enable row level security;
+alter table public.bill_payments enable row level security;
 alter table public.installer_job_links enable row level security;
 alter table public.audit_log enable row level security;
 alter table public.attachments enable row level security;
@@ -1158,15 +1173,50 @@ create policy "payments admin only" on public.payments for all
 drop policy if exists "payment_allocations admin only" on public.payment_allocations;
 create policy "payment_allocations admin only" on public.payment_allocations for all
   using (public.is_admin()) with check (public.is_admin());
+-- Accounts Payable (migration 027): Admin-only end to end — one policy
+-- per operation, each requiring is_admin(). Stricter than
+-- invoice_payments on purpose: AP money never reaches Sales.
 drop policy if exists "vendors admin only" on public.vendors;
-create policy "vendors admin only" on public.vendors for all
+drop policy if exists "vendors admin select" on public.vendors;
+create policy "vendors admin select" on public.vendors for select
+  using (public.is_admin());
+drop policy if exists "vendors admin insert" on public.vendors;
+create policy "vendors admin insert" on public.vendors for insert
+  with check (public.is_admin());
+drop policy if exists "vendors admin update" on public.vendors;
+create policy "vendors admin update" on public.vendors for update
   using (public.is_admin()) with check (public.is_admin());
+drop policy if exists "vendors admin delete" on public.vendors;
+create policy "vendors admin delete" on public.vendors for delete
+  using (public.is_admin());
+
 drop policy if exists "vendor_bills admin only" on public.vendor_bills;
-create policy "vendor_bills admin only" on public.vendor_bills for all
+drop policy if exists "vendor_bills admin select" on public.vendor_bills;
+create policy "vendor_bills admin select" on public.vendor_bills for select
+  using (public.is_admin());
+drop policy if exists "vendor_bills admin insert" on public.vendor_bills;
+create policy "vendor_bills admin insert" on public.vendor_bills for insert
+  with check (public.is_admin());
+drop policy if exists "vendor_bills admin update" on public.vendor_bills;
+create policy "vendor_bills admin update" on public.vendor_bills for update
   using (public.is_admin()) with check (public.is_admin());
-drop policy if exists "vendor_payments admin only" on public.vendor_payments;
-create policy "vendor_payments admin only" on public.vendor_payments for all
+drop policy if exists "vendor_bills admin delete" on public.vendor_bills;
+create policy "vendor_bills admin delete" on public.vendor_bills for delete
+  using (public.is_admin());
+
+drop policy if exists "vendor_payments admin only" on public.bill_payments;
+drop policy if exists "bill_payments admin select" on public.bill_payments;
+create policy "bill_payments admin select" on public.bill_payments for select
+  using (public.is_admin());
+drop policy if exists "bill_payments admin insert" on public.bill_payments;
+create policy "bill_payments admin insert" on public.bill_payments for insert
+  with check (public.is_admin());
+drop policy if exists "bill_payments admin update" on public.bill_payments;
+create policy "bill_payments admin update" on public.bill_payments for update
   using (public.is_admin()) with check (public.is_admin());
+drop policy if exists "bill_payments admin delete" on public.bill_payments;
+create policy "bill_payments admin delete" on public.bill_payments for delete
+  using (public.is_admin());
 
 -- installer_job_links: read for active users, write for Admin (Phase 5
 -- will refine this once tracker logins exist).

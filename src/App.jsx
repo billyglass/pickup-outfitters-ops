@@ -22,6 +22,7 @@ import SalesDashboard from './components/SalesDashboard.jsx'
 import ShopChat from './components/ShopChat.jsx'
 import Payments from './components/Payments.jsx'
 import AccountsReceivable from './components/AccountsReceivable.jsx'
+import AccountsPayable from './components/AccountsPayable.jsx'
 import EndOfDay from './components/EndOfDay.jsx'
 import CollapsibleCard, { useCollapsed, CollapseButton } from './components/CollapsibleCard.jsx'
 
@@ -1059,9 +1060,7 @@ export default function App() {
           <EndOfDay data={data} today={todayStr} isAdmin={isAdmin} userId={user?.id} onReload={loadData} onOpenInvoice={(inv) => openTicket('invoice', inv.id, 'view')} />
         )}
         {tab === 'ap' && isAdmin && (
-          <Placeholder id="placeholder-ap" userId={user?.id} title="Accounts payable" phase="Phase 3">
-            Vendor records, vendor bills, due dates, payment history, and duplicate-bill warnings.
-          </Placeholder>
+          <AccountsPayable data={data} today={todayStr} userId={user?.id} />
         )}
         {tab === 'reports' && isAdmin && (
           <Placeholder id="placeholder-reports" userId={user?.id} title="Reports" phase="Phase 4">
