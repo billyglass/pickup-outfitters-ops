@@ -1,9 +1,9 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { store } from '../lib/store.js'
 import { fmtDate, money, roundCents, todayStr, displayInvoiceStatus } from '../lib/tickets.js'
 import {
   openInvoicesForCustomer, autoAllocateOldestFirst, validateAllocations,
-  creditAvailable, totalCreditAvailable, invoiceBalance,
+  creditAvailable, totalCreditAvailable, invoiceBalance, overpaymentCreditForCustomer,
 } from '../lib/arExtras.js'
 import { useCollapsed, CollapseButton } from './CollapsibleCard.jsx'
 
@@ -28,6 +28,16 @@ export default function CustomerMoney({ customer, invoices, userId, onReload }) 
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
   const [busy, setBusy] = useState(false)
+  // H-7: a ref closes the same-tick double-submit window the disabled
+  // button cannot (state updates are async) — every money action here
+  // runs through beginSubmit/endSubmit.
+  const submittingRef = useRef(false)
+  const beginSubmit = () => {
+    if (submittingRef.current) return false
+    submittingRef.current = true
+    return true
+  }
+  const endSubmit = () => { submittingRef.current = false }
   const { collapsed, toggle } = useCollapsed(userId, 'profile-money')
 
   // Receive payment form
@@ -50,6 +60,7 @@ export default function CustomerMoney({ customer, invoices, userId, onReload }) 
   // Apply credit form
   const [applyInvoiceId, setApplyInvoiceId] = useState('')
   const [applyAmount, setApplyAmount] = useState('')
+  const [confirmApplyOverpay, setConfirmApplyOverpay] = useState(null) // { amount, over, number } or null
 
   // Refund form (one credit at a time)
   const [refundFor, setRefundFor] = useState(null)
@@ -66,6 +77,10 @@ export default function CustomerMoney({ customer, invoices, userId, onReload }) 
   )
   const openBalance = roundCents(openInvoices.reduce((s, inv) => s + invoiceBalance(inv), 0))
   const creditTotal = totalCreditAvailable(credits)
+  // C-11: overpayments sitting on Paid invoices are customer money too —
+  // the position nets them so the profile agrees with the statement.
+  const overpaymentCredit = overpaymentCreditForCustomer(invoices, customer.id)
+  const netDue = roundCents(openBalance - creditTotal - overpaymentCredit)
 
   async function load() {
     setLoading(true)
@@ -132,6 +147,7 @@ export default function CustomerMoney({ customer, invoices, userId, onReload }) 
       setConfirmOverAlloc(check)
       return
     }
+    if (!beginSubmit()) return
     setBusy(true)
     try {
       const result = await store.receiveCustomerPayment(customer.id, {
@@ -140,6 +156,9 @@ export default function CustomerMoney({ customer, invoices, userId, onReload }) 
         method: recvMethod,
         reference: recvReference,
         note: recvNote,
+        // The over-allocation confirm above is the explicit overpay
+        // confirm the store now requires (H-1).
+        allow_overpay: !!confirmOverAlloc,
       }, allocations, userId)
       const parts = []
       if (result.payments.length) {
@@ -159,6 +178,7 @@ export default function CustomerMoney({ customer, invoices, userId, onReload }) 
       setError(err.message || 'Could not receive the payment.')
     } finally {
       setBusy(false)
+      endSubmit()
     }
   }
 
@@ -167,6 +187,7 @@ export default function CustomerMoney({ customer, invoices, userId, onReload }) 
     setError('')
     const amount = roundCents(Number(memoAmount) || 0)
     if (!(amount > 0)) { setError('Enter a credit amount greater than $0.'); return }
+    if (!beginSubmit()) return
     setBusy(true)
     try {
       await store.addCreditMemo(customer.id, { amount, reference: memoReference, note: memoNote }, userId)
@@ -180,33 +201,48 @@ export default function CustomerMoney({ customer, invoices, userId, onReload }) 
       setError(err.message || 'Could not add the credit.')
     } finally {
       setBusy(false)
+      endSubmit()
     }
   }
 
   function pickApplyInvoice(invoiceId) {
     setApplyInvoiceId(invoiceId)
+    setConfirmApplyOverpay(null)
     const inv = openInvoices.find((i) => i.id === invoiceId)
+    // Default = min(available, balance) (H-1) so credit never traps
+    // on a small invoice by default.
     if (inv) setApplyAmount(Math.min(creditTotal, invoiceBalance(inv)).toFixed(2))
   }
 
-  async function applyCreditNow() {
+  async function applyCreditNow(confirmedOverpay = false) {
     setError('')
     const amount = roundCents(Number(applyAmount) || 0)
     if (!applyInvoiceId) { setError('Pick an invoice to apply the credit to.'); return }
     if (!(amount > 0)) { setError('Enter a credit amount greater than $0.'); return }
     if (amount > creditTotal) { setError('That is more credit than the customer has available.'); return }
+    const inv = openInvoices.find((i) => i.id === applyInvoiceId)
+    if (inv && amount > invoiceBalance(inv) && !confirmedOverpay) {
+      setConfirmApplyOverpay({ amount, over: roundCents(amount - invoiceBalance(inv)), number: inv.number })
+      return
+    }
+    if (!beginSubmit()) return
     setBusy(true)
     try {
-      const { invoice } = await store.applyCredit(applyInvoiceId, amount, userId)
-      setNotice(`$${money(amount)} credit applied to ${invoice?.number || 'the invoice'}.`)
+      const result = await store.applyCredit(applyInvoiceId, amount, userId, { allowOverpay: confirmedOverpay })
+      setNotice(
+        `$${money(amount)} credit applied to ${result.invoice?.number || 'the invoice'}.` +
+        (result.creditIdMissing ? ' (The credit link attaches once the update finishes deploying; until then, deleting this payment will not auto-restore the credit.)' : '')
+      )
       setApplyInvoiceId('')
       setApplyAmount('')
+      setConfirmApplyOverpay(null)
       await load()
       if (onReload) await onReload()
     } catch (err) {
       setError(err.message || 'Could not apply the credit.')
     } finally {
       setBusy(false)
+      endSubmit()
     }
   }
 
@@ -224,6 +260,7 @@ export default function CustomerMoney({ customer, invoices, userId, onReload }) 
     const amount = roundCents(Number(refundAmount) || 0)
     if (!(amount > 0)) { setError('Enter a refund amount greater than $0.'); return }
     if (amount > creditAvailable(credit)) { setError('That refund is more than the credit still available.'); return }
+    if (!beginSubmit()) return
     setBusy(true)
     try {
       await store.refundCredit(credit.id, {
@@ -240,11 +277,13 @@ export default function CustomerMoney({ customer, invoices, userId, onReload }) 
       setError(err.message || 'Could not record the refund.')
     } finally {
       setBusy(false)
+      endSubmit()
     }
   }
 
   async function voidNow(credit) {
     setError('')
+    if (!beginSubmit()) return
     setBusy(true)
     try {
       await store.voidCredit(credit.id)
@@ -255,6 +294,7 @@ export default function CustomerMoney({ customer, invoices, userId, onReload }) 
       setError(err.message || 'Could not void the credit.')
     } finally {
       setBusy(false)
+      endSubmit()
     }
   }
 
@@ -271,6 +311,12 @@ export default function CustomerMoney({ customer, invoices, userId, onReload }) 
         <p style={{ marginTop: 0 }}>
           <strong>Open balance:</strong> ${money(openBalance)} ({openInvoices.length} open invoice{openInvoices.length === 1 ? '' : 's'})
           {' · '}<strong>Credit available:</strong> ${money(creditTotal)}
+          {overpaymentCredit > 0 && (
+            <>{' · '}<strong>Overpayment credit:</strong> ${money(overpaymentCredit)} <span className="muted">(overpaid on a settled invoice)</span></>
+          )}
+          {(creditTotal > 0 || overpaymentCredit > 0) && (
+            <><br /><strong>Net due:</strong> ${money(netDue)}{netDue < 0 ? ' (credit owed to customer)' : ''}</>
+          )}
         </p>
         {error && <div className="error">{error}</div>}
         {notice && <div className="success">{notice}</div>}
@@ -497,11 +543,21 @@ export default function CustomerMoney({ customer, invoices, userId, onReload }) 
                     ))}
                   </select>
                   <input type="number" min="0" step="0.01" placeholder="0.00" style={{ width: 130 }}
-                    value={applyAmount} onChange={(e) => setApplyAmount(e.target.value)} aria-label="Credit amount to apply" />
-                  <button className="btn" type="button" disabled={busy || !applyInvoiceId || !(Number(applyAmount) > 0)} onClick={applyCreditNow}>
-                    {busy ? 'Applying…' : 'Apply credit'}
-                  </button>
+                    value={applyAmount} onChange={(e) => { setApplyAmount(e.target.value); setConfirmApplyOverpay(null) }} aria-label="Credit amount to apply" />
+                  {!confirmApplyOverpay && (
+                    <button className="btn" type="button" disabled={busy || !applyInvoiceId || !(Number(applyAmount) > 0)} onClick={() => applyCreditNow()}>
+                      {busy ? 'Applying…' : 'Apply credit'}
+                    </button>
+                  )}
                 </div>
+                {confirmApplyOverpay && (
+                  <div className="warn" style={{ marginTop: 12 }}>
+                    This applies ${money(confirmApplyOverpay.over)} more credit than the balance due on {confirmApplyOverpay.number} —
+                    the extra stays trapped on that invoice as an overpayment.{' '}
+                    <button className="btn small" type="button" disabled={busy} onClick={() => applyCreditNow(true)}>{busy ? 'Applying…' : 'Apply it anyway'}</button>{' '}
+                    <button className="btn secondary small" type="button" onClick={() => setConfirmApplyOverpay(null)}>Cancel</button>
+                  </div>
+                )}
               </div>
             )}
           </>

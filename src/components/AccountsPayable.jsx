@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { store } from '../lib/store.js'
 import { fmtDate, money, roundCents } from '../lib/tickets.js'
 import {
@@ -37,6 +37,15 @@ function BillPayments({ bill, payments, profiles, today, userId, onRecorded, onD
   const [reference, setReference] = useState('')
   const [note, setNote] = useState('')
   const [busy, setBusy] = useState(false)
+  // H-7 mirror: Enter handlers must respect the same guard as the
+  // button; the ref also closes the same-tick double-submit window.
+  const submittingRef = useRef(false)
+  const beginSubmit = () => {
+    if (submittingRef.current) return false
+    submittingRef.current = true
+    return true
+  }
+  const endSubmit = () => { submittingRef.current = false }
   const [confirmOverpay, setConfirmOverpay] = useState(null)
   const [confirmDeleteId, setConfirmDeleteId] = useState(null)
   const [savedMsg, setSavedMsg] = useState('')
@@ -47,6 +56,7 @@ function BillPayments({ bill, payments, profiles, today, userId, onRecorded, onD
   const profileName = (id) => (profiles || []).find((p) => p.id === id)?.name || '—'
 
   async function doRecord(amountToRecord) {
+    if (!beginSubmit()) return
     setError('')
     setBusy(true)
     try {
@@ -67,6 +77,7 @@ function BillPayments({ bill, payments, profiles, today, userId, onRecorded, onD
       setError(err.message || 'Could not record payment.')
     } finally {
       setBusy(false)
+      endSubmit()
     }
   }
 
@@ -79,6 +90,7 @@ function BillPayments({ bill, payments, profiles, today, userId, onRecorded, onD
   }
 
   function record() {
+    if (busy || submittingRef.current) return
     const amt = roundCents(Number(amount) || 0)
     if (!(amt > 0)) { setError('Enter a payment amount greater than $0.'); return }
     if (amt > balance) {
@@ -89,7 +101,9 @@ function BillPayments({ bill, payments, profiles, today, userId, onRecorded, onD
   }
 
   async function remove(payment) {
+    if (!beginSubmit()) return
     setError('')
+    setBusy(true)
     try {
       const { bill: updated } = await store.deleteBillPayment(payment.id, bill.id)
       setConfirmDeleteId(null)
@@ -97,6 +111,9 @@ function BillPayments({ bill, payments, profiles, today, userId, onRecorded, onD
       onDeleted(payment.id, updated)
     } catch (err) {
       setError(err.message || 'Delete failed.')
+    } finally {
+      setBusy(false)
+      endSubmit()
     }
   }
 
@@ -123,7 +140,7 @@ function BillPayments({ bill, payments, profiles, today, userId, onRecorded, onD
               {confirmDeleteId === p.id ? (
                 <span>
                   Delete this payment? The balance goes back up.{' '}
-                  <button className="btn danger small" type="button" onClick={() => remove(p)}>Yes, delete</button>{' '}
+                  <button className="btn danger small" type="button" disabled={busy} onClick={() => remove(p)}>Yes, delete</button>{' '}
                   <button className="btn secondary small" type="button" onClick={() => setConfirmDeleteId(null)}>Cancel</button>
                 </span>
               ) : (

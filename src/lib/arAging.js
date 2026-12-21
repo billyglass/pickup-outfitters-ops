@@ -67,6 +67,14 @@ export function isAgingInvoice(invoice) {
 // bucket, and creditsTotal — the sum of negative balances on live
 // invoices (overpaid = a credit), reported as a positive number. Only
 // the buckets carry receivables; credits are reported separately.
+//
+// Bug hunt C-11 (Dec 21): the credits branch must include Paid — an
+// overpaid invoice derives Paid with a negative balance, so the old
+// Issued/Billed/Partially Paid set never matched and creditsTotal was
+// always $0. Draft (deposit on an unfinished ticket) and Void stay
+// excluded: that money is not a settled customer credit yet.
+export const OVERPAYMENT_CREDIT_STATUSES = ['Issued', 'Billed', 'Partially Paid', 'Paid']
+
 export function agingSummary(invoices, todayStr) {
   const buckets = { 'not-billed': 0, current: 0, '1-30': 0, '31-60': 0, '61-90': 0, '90+': 0 }
   let total = 0
@@ -77,9 +85,9 @@ export function agingSummary(invoices, todayStr) {
       const b = agingBucket(inv, todayStr)
       buckets[b] = roundCents(buckets[b] + bal)
       total = roundCents(total + bal)
-    } else if (['Issued', 'Billed', 'Partially Paid'].includes(inv.status) && bal < 0) {
+    } else if (OVERPAYMENT_CREDIT_STATUSES.includes(inv.status) && bal < 0) {
       creditsTotal = roundCents(creditsTotal - bal)
     }
   }
-  return { total, buckets, creditsTotal }
+  return { total, buckets, creditsTotal, netTotal: roundCents(total - creditsTotal) }
 }

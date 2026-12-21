@@ -202,23 +202,30 @@ export function invoiceBillingDates(terms) {
 // A deposit is just a payment: paid is the sum of the invoice's payments,
 // balance = total - paid (negative = overpaid / credit). Status follows
 // ONLY for live invoices — Draft and Void are never touched by this logic:
-// total > 0 and paid >= total -> Paid; paid > 0 -> Partially Paid;
-// otherwise the invoice keeps its pre-payment state — Billed stays Billed
-// if it was billed, Issued stays Issued if it was not (Nov 25). The caller
-// passes `billed` — whether the invoice has a billing date (issue_date
-// set) or is already status Billed; it defaults to
-// currentStatus === 'Billed' when omitted. That matters when the last
-// payment is deleted: a Partially Paid invoice goes back to Billed if it
-// was billed, Issued if it was not. Pure function — the store layer
-// (Supabase + local) both use it, so the math can never drift between
-// backends.
+// paid >= total -> Paid; paid > 0 -> Partially Paid; otherwise the
+// invoice keeps its pre-payment state — Billed stays Billed if it was
+// billed, Issued stays Issued if it was not (Nov 25). The caller passes
+// `billed` — whether the invoice has a billing date (issue_date set) or
+// is already status Billed; it defaults to currentStatus === 'Billed'
+// when omitted. That matters when the last payment is deleted: a
+// Partially Paid invoice goes back to Billed if it was billed, Issued if
+// it was not. Pure function — the store layer (Supabase + local) both
+// use it, so the math can never drift between backends.
+//
+// Zero/negative totals (bug hunt M-1, Dec 21): a live invoice whose
+// total is $0 or less (no-charge job, credit lines outweighing charges)
+// owes nothing, so it derives Paid — it must not sit Open/Billed at $0
+// forever. Draft stays Draft (still being written, even at $0) and Void
+// is untouched, same as always. A negative total keeps its negative
+// balanceDue, so the amount the shop owes the customer stays visible as
+// overpayment credit (C-11) instead of being zeroed away.
 export function deriveInvoiceBalance(total, paid, currentStatus, billed = currentStatus === 'Billed') {
   const t = roundCents(Number(total) || 0)
   const p = roundCents(Number(paid) || 0)
   const balanceDue = roundCents(t - p)
   let status = currentStatus
   if (['Issued', 'Billed', 'Partially Paid', 'Paid'].includes(currentStatus)) {
-    status = t > 0 && p >= t ? 'Paid' : p > 0 ? 'Partially Paid' : (billed ? 'Billed' : 'Issued')
+    status = p >= t ? 'Paid' : p > 0 ? 'Partially Paid' : (billed ? 'Billed' : 'Issued')
   }
   return { paid: p, balanceDue, status }
 }

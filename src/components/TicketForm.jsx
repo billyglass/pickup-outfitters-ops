@@ -365,8 +365,13 @@ export default function TicketForm({
         let lastUpdated = null
         for (const p of pendingPayments) {
           try {
+            // Staged payments were deliberately entered against this
+            // invoice while it was being written (with an overpay
+            // warning at staging time when a total existed) — they
+            // carry the explicit overpay confirm into the store (H-1).
             const { invoice: updated } = await store.recordPayment(saved.id, {
               amount: p.amount, payment_date: p.payment_date, method: p.method, reference: p.reference, note: p.note,
+              allow_overpay: true,
             }, user?.id)
             if (updated) lastUpdated = updated
           } catch (payErr) {

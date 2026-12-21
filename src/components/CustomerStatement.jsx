@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useState } from 'react'
 import { store } from '../lib/store.js'
-import { fmtDate, money, roundCents } from '../lib/tickets.js'
+import { fmtDate, money } from '../lib/tickets.js'
 import { agingBucket, agingBucketLabel } from '../lib/arAging.js'
-import { openInvoicesForCustomer, invoiceBalance, statementTotals, recentPayments, totalCreditAvailable } from '../lib/arExtras.js'
+import { openInvoicesForCustomer, invoiceBalance, statementTotals, recentPayments, totalCreditAvailable, overpaymentCreditForCustomer } from '../lib/arExtras.js'
 import { formatPhone } from '../lib/phones.js'
 
 // Customer statement (Phase 3 completion, Dec 21) — Admin-only print
@@ -22,7 +22,17 @@ export default function CustomerStatement({ customer, contacts, addresses, invoi
     () => openInvoicesForCustomer(invoices, customer.id),
     [invoices, customer.id]
   )
-  const totals = useMemo(() => statementTotals(openInvoices, today), [openInvoices, today])
+  // C-11: an overpayment on a settled invoice is customer money — it
+  // prints as its own line and nets against the balance due, so the
+  // statement reconciles instead of overstating what is owed.
+  const overpaymentCredit = useMemo(
+    () => overpaymentCreditForCustomer(invoices, customer.id),
+    [invoices, customer.id]
+  )
+  const totals = useMemo(
+    () => statementTotals(openInvoices, today, { creditOnAccount: creditAvailableTotal, overpaymentCredit }),
+    [openInvoices, today, creditAvailableTotal, overpaymentCredit]
+  )
   const recent = useMemo(() => recentPayments(payments, today, 90), [payments, today])
   const invoiceById = useMemo(() => new Map((invoices || []).map((i) => [i.id, i])), [invoices])
 
@@ -58,7 +68,7 @@ export default function CustomerStatement({ customer, contacts, addresses, invoi
   const addressLines = billing
     ? [billing.line1, billing.line2, [billing.city, billing.state, billing.zip].filter(Boolean).join(' ')].filter(Boolean)
     : []
-  const netDue = roundCents(totals.totalBalance - creditAvailableTotal)
+  const netDue = totals.netDue
 
   return (
     <div className="print-sheet">
@@ -155,10 +165,13 @@ export default function CustomerStatement({ customer, contacts, addresses, invoi
             <tbody>
               <tr className="print-total-row"><td><strong>Total balance due</strong></td><td><strong>${money(totals.totalBalance)}</strong></td></tr>
               {creditAvailableTotal > 0 && (
-                <>
-                  <tr><td>Credit on account</td><td>−${money(creditAvailableTotal)}</td></tr>
-                  <tr><td>Balance due after credit</td><td>${money(netDue)}</td></tr>
-                </>
+                <tr><td>Credit on account</td><td>−${money(creditAvailableTotal)}</td></tr>
+              )}
+              {overpaymentCredit > 0 && (
+                <tr><td>Overpayment credit</td><td>−${money(overpaymentCredit)}</td></tr>
+              )}
+              {(creditAvailableTotal > 0 || overpaymentCredit > 0) && (
+                <tr><td><strong>Net balance due</strong></td><td><strong>${money(netDue)}</strong></td></tr>
               )}
             </tbody>
           </table>

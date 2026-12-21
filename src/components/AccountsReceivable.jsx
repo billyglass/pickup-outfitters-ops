@@ -92,7 +92,9 @@ export default function AccountsReceivable({ data, today, userId, onOpenInvoice 
         ))}
       </div>
       {summary.creditsTotal > 0 && (
-        <p className="muted small">Credits (overpaid): ${money(summary.creditsTotal)}</p>
+        <p className="muted small">
+          Credits (overpaid invoices): ${money(summary.creditsTotal)} · Net receivable after credits: ${money(summary.netTotal)}
+        </p>
       )}
       <div className="row filters" style={{ marginTop: 12 }}>
         <select value={bucket} onChange={(e) => setBucket(e.target.value)} aria-label="Filter by aging bucket">

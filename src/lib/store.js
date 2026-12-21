@@ -5,7 +5,7 @@ import { titleCaseName } from './names.js'
 import { formatPhone, phoneMatches } from './phones.js'
 import { unclosedAddedDays } from './endOfDay.js'
 import { deriveBillBalance } from './ap.js'
-import { creditAvailable, creditApplySplit } from './arExtras.js'
+import { creditAvailable, creditApplySplit, validatePaymentTarget, paidSoFarOrThrow, ALLOCATABLE_STATUSES } from './arExtras.js'
 
 // Data layer. Two backends behind one API (same pattern as the tracker):
 //   - Supabase (when env vars are set): shared Postgres, RLS enforced.
@@ -421,19 +421,26 @@ async function sbSaveTicket(kind, ticket, lines, userId) {
   const table = ticketTable(kind)
   const totals = computeTotals(lines, ticket.tax_rate, ticket.labor_lump)
   // Phase 3 payments: an invoice's balance is total minus what has already
-  // been paid — never just the total. Best effort: if the payments table
-  // doesn't exist yet (pre-migration 016) the lookup fails and paid stays
-  // 0, so the save still works exactly as before. A ticket save must never
-  // break because of the payments table.
+  // been paid — never just the total. Bug hunt C-10 (Dec 21): if the
+  // payments lookup fails, ABORT the save before anything is written.
+  // The old fall-through treated paid as $0 on any error, so editing a
+  // Paid/Partially Paid invoice during a blip resurrected its full
+  // balance and flipped its status back, silently. (Batch 1's DB guard
+  // makes that loud for Sales; Admin is guard-exempt, so this app-level
+  // abort is the real fix.) Migration 016 is long live — there is no
+  // pre-migration state left to tolerate.
   let paidSoFar = 0
   if (kind === 'invoice' && ticket.id) {
+    let result
     try {
-      const { data: pays, error: payErr } = await supabase
+      result = await supabase
         .from('invoice_payments')
         .select('amount')
         .eq('invoice_id', ticket.id)
-      if (!payErr && pays) paidSoFar = roundCents(pays.reduce((s, p) => s + (Number(p.amount) || 0), 0))
-    } catch { /* pre-migration: no payments table yet — paid stays 0 */ }
+    } catch {
+      throw new Error("Couldn't verify payments on this invoice — nothing was saved. Try again in a moment.")
+    }
+    paidSoFar = paidSoFarOrThrow(result)
   }
   // Vehicle upsert from the ticket's own VIN/YMM fields. For a NEW ticket
   // this runs before the insert; for an EXISTING ticket it runs after the
@@ -1931,6 +1938,19 @@ async function sbRecomputeInvoiceBalance(invoiceId) {
 async function sbRecordPayment(invoiceId, fields, userId) {
   const amount = roundCents(Number(fields?.amount) || 0)
   if (!(amount > 0)) throw new Error('Enter a payment amount greater than $0.')
+  // Store-level validation (bug hunt H-1): no payments on Void, none on
+  // Paid and no silent overpay without the caller's explicit overpay
+  // confirm (fields.allow_overpay — set only by the UI confirm path and
+  // the staged-payment write, never by default). The DB guard already
+  // blocks Sales on Paid/Void; this makes Admin follow the same rule.
+  const { data: inv, error: invErr } = await supabase
+    .from('invoices')
+    .select('id, number, status, balance_due, total')
+    .eq('id', invoiceId)
+    .single()
+  if (invErr || !inv) throw new Error('Invoice not found.')
+  const invalid = validatePaymentTarget(inv, amount, { allowOverpay: fields?.allow_overpay === true })
+  if (invalid) throw new Error(invalid)
   const { data, error } = await supabase
     .from('invoice_payments')
     .insert({
@@ -1949,18 +1969,52 @@ async function sbRecordPayment(invoiceId, fields, userId) {
   return { payment: data, invoice }
 }
 
+// Deleting a payment (Admin-only). Bug hunt C-6 (Dec 21): a Credit
+// payment carries credit_id (migration 030) naming the credit it spent,
+// so deleting it restores that credit's amount_used — the customer's
+// money goes back on account instead of vanishing from both sides.
+// Legacy Credit payments without credit_id (written before 030) cannot
+// be auto-restored; the UI confirm warns before deleting those, and the
+// result flags legacyCredit so the UI can say so afterwards too.
+// Order: delete the payment first, then restore, then recompute. If the
+// restore fails the error says exactly what happened and how much —
+// the flow is not atomic (C-7, batch 3), but it is never silent.
 async function sbDeletePayment(paymentId, isAdmin) {
   if (!isAdmin) throw new Error('Only an Admin can delete a payment.')
   const { data: pay, error: payErr } = await supabase
     .from('invoice_payments')
-    .select('invoice_id')
+    .select('*')
     .eq('id', paymentId)
     .single()
   if (payErr || !pay) throw new Error('Payment not found.')
   const { error } = await supabase.from('invoice_payments').delete().eq('id', paymentId)
   if (error) throw error
+  let creditRestored = 0
+  if (pay.credit_id) {
+    const amount = roundCents(Number(pay.amount) || 0)
+    try {
+      const { data: credit, error: credErr } = await supabase
+        .from('customer_credits')
+        .select('id, amount_used')
+        .eq('id', pay.credit_id)
+        .single()
+      if (credErr || !credit) throw credErr || new Error('Credit not found.')
+      const restored = Math.max(0, roundCents((Number(credit.amount_used) || 0) - amount))
+      const { error: updErr } = await supabase
+        .from('customer_credits')
+        .update({ amount_used: restored })
+        .eq('id', pay.credit_id)
+      if (updErr) throw updErr
+      creditRestored = amount
+    } catch {
+      const invoice = await sbRecomputeInvoiceBalance(pay.invoice_id).catch(() => null)
+      const err = new Error(`Payment deleted, but the $${amount.toFixed(2)} credit could not be restored to the customer's account automatically. The credit (id ${pay.credit_id}) still shows that amount as used — it needs a manual fix.`)
+      err.invoice = invoice
+      throw err
+    }
+  }
   const invoice = await sbRecomputeInvoiceBalance(pay.invoice_id)
-  return { invoice }
+  return { invoice, creditRestored, legacyCredit: pay.method === 'Credit' && !pay.credit_id }
 }
 
 function localListPayments(invoiceId) {
@@ -2007,6 +2061,12 @@ function localRecomputeInvoiceBalance(invoiceId) {
 function localRecordPayment(invoiceId, fields, userId) {
   const amount = roundCents(Number(fields?.amount) || 0)
   if (!(amount > 0)) throw new Error('Enter a payment amount greater than $0.')
+  // Same store-level validation as Supabase (H-1) — local mode must
+  // teach the same rules, not mask them.
+  const inv = lsRead(LS_INVOICES, []).find((r) => r.id === invoiceId)
+  if (!inv) throw new Error('Invoice not found.')
+  const invalid = validatePaymentTarget(inv, amount, { allowOverpay: fields?.allow_overpay === true })
+  if (invalid) throw new Error(invalid)
   const payment = {
     id: uid(),
     invoice_id: invoiceId,
@@ -2029,8 +2089,23 @@ function localDeletePayment(paymentId, isAdmin) {
   const pay = rows.find((p) => p.id === paymentId)
   if (!pay) throw new Error('Payment not found.')
   lsWrite(LS_INVOICE_PAYMENTS, rows.filter((p) => p.id !== paymentId))
+  // C-6 mirror: a Credit payment restores the credit it spent.
+  let creditRestored = 0
+  if (pay.credit_id) {
+    const amount = roundCents(Number(pay.amount) || 0)
+    const credits = lsRead(LS_CUSTOMER_CREDITS, [])
+    const idx = credits.findIndex((c) => c.id === pay.credit_id)
+    if (idx >= 0) {
+      credits[idx] = {
+        ...credits[idx],
+        amount_used: Math.max(0, roundCents((Number(credits[idx].amount_used) || 0) - amount)),
+      }
+      lsWrite(LS_CUSTOMER_CREDITS, credits)
+      creditRestored = amount
+    }
+  }
   const invoice = localRecomputeInvoiceBalance(pay.invoice_id)
-  return { invoice }
+  return { invoice, creditRestored, legacyCredit: pay.method === 'Credit' && !pay.credit_id }
 }
 
 // --- AR extras: allocations + customer credits (Phase 3, Dec 21) ----------
@@ -2050,8 +2125,23 @@ function localDeletePayment(paymentId, isAdmin) {
 async function sbReceiveCustomerPayment(customerId, fields, allocations, userId) {
   const total = roundCents(Number(fields?.amount) || 0)
   if (!(total > 0)) throw new Error('Enter a payment amount greater than $0.')
-  const rows = (allocations || []).filter((a) => roundCents(Number(a?.amount) || 0) > 0)
-  const allocatedTotal = roundCents(rows.reduce((s, a) => s + roundCents(Number(a.amount) || 0), 0))
+  // Store-level allocation validation (bug hunt H-1): every allocation
+  // must be > $0, name a different invoice, and — checked against the
+  // live rows below — belong to this customer, be a live receivable
+  // (not Draft/Paid/Void), and not exceed the invoice's balance unless
+  // the caller passed the explicit overpay confirm. Nothing is written
+  // until every allocation passes.
+  const rows = []
+  const seen = new Set()
+  for (const a of allocations || []) {
+    const amount = roundCents(Number(a?.amount) || 0)
+    if (!(amount > 0)) throw new Error('Every allocation must be greater than $0.')
+    if (!a?.invoice_id) throw new Error('One of the allocations does not name an invoice.')
+    if (seen.has(a.invoice_id)) throw new Error('The same invoice is allocated twice — combine it into one amount.')
+    seen.add(a.invoice_id)
+    rows.push({ invoice_id: a.invoice_id, amount })
+  }
+  const allocatedTotal = roundCents(rows.reduce((s, a) => s + a.amount, 0))
   if (allocatedTotal > total) {
     throw new Error('Allocations add up to more than the payment — reduce an allocation or raise the payment amount.')
   }
@@ -2063,6 +2153,26 @@ async function sbReceiveCustomerPayment(customerId, fields, allocations, userId)
   const groupId = uid()
   let payments = []
   try {
+    if (rows.length) {
+      const { data: invs, error: invErr } = await supabase
+        .from('invoices')
+        .select('id, number, customer_id, status, balance_due, total')
+        .in('id', rows.map((a) => a.invoice_id))
+      if (invErr) throw invErr
+      const byId = new Map((invs || []).map((i) => [i.id, i]))
+      for (const a of rows) {
+        const inv = byId.get(a.invoice_id)
+        if (!inv) throw new Error('One of the allocated invoices was not found.')
+        if (inv.customer_id !== customerId) {
+          throw new Error(`${inv.number || 'One allocated invoice'} belongs to a different customer — allocations can only go to this customer's invoices.`)
+        }
+        if (!ALLOCATABLE_STATUSES.includes(inv.status)) {
+          throw new Error(`${inv.number || 'One allocated invoice'} is ${inv.status === 'Issued' ? 'Open' : inv.status} — payments can only be allocated to open invoices.`)
+        }
+        const invalid = validatePaymentTarget(inv, a.amount, { allowOverpay: fields?.allow_overpay === true })
+        if (invalid) throw new Error(invalid)
+      }
+    }
     if (rows.length) {
       const { data, error } = await supabase
         .from('invoice_payments')
@@ -2150,20 +2260,31 @@ async function sbAddCreditMemo(customerId, fields, userId) {
 }
 
 // Apply customer credit to one invoice: oldest credit first (spanning
-// several credits when needed), one payment row with method 'Credit',
-// then the invoice recomputes like any other payment. Any active user
-// (matches recording a payment at the counter).
-async function sbApplyCredit(invoiceId, amount, userId) {
+// several credits when needed), then the invoice recomputes like any
+// other payment. Any active user (matches recording a payment at the
+// counter). Bug hunt batch 2 (Dec 21):
+//   - H-1: the store validates the target — no credit onto a Void
+//     invoice, none onto a Paid invoice or above the balance without
+//     the caller's explicit overpay confirm (options.allowOverpay),
+//     so credit cannot silently trap on a small invoice.
+//   - C-6: one payment row PER CREDIT PORTION, each stamped with
+//     credit_id (migration 030), so deleting a portion restores
+//     exactly that credit. Display impact: an application spanning
+//     two credits shows as two Credit rows in the invoice history and
+//     Payments tab instead of one combined row.
+async function sbApplyCredit(invoiceId, amount, userId, options = {}) {
   const wanted = roundCents(Number(amount) || 0)
   if (!(wanted > 0)) throw new Error('Enter a credit amount greater than $0.')
   try {
     const { data: inv, error: invErr } = await supabase
       .from('invoices')
-      .select('id, customer_id')
+      .select('id, number, customer_id, status, balance_due, total')
       .eq('id', invoiceId)
       .single()
     if (invErr || !inv) throw new Error('Invoice not found.')
     if (!inv.customer_id) throw new Error('This invoice has no customer record, so there is no credit to apply.')
+    const invalid = validatePaymentTarget(inv, wanted, { allowOverpay: options?.allowOverpay === true, kind: 'credit' })
+    if (invalid) throw new Error(invalid)
     const credits = await sbListCustomerCredits(inv.customer_id)
     const split = creditApplySplit(credits, wanted)
     if (!split.ok) throw new Error(split.error)
@@ -2187,22 +2308,38 @@ async function sbApplyCredit(invoiceId, amount, userId) {
       if (error) throw error
       updatedCredits.push(data)
     }
-    const { data: payment, error: payErr } = await supabase
+    const portionRows = split.splits.map((s) => ({
+      invoice_id: invoiceId,
+      amount: s.amount,
+      payment_date: todayStr(),
+      method: 'Credit',
+      reference: 'Credit applied',
+      note: null,
+      credit_id: s.credit_id,
+      created_by: userId || null,
+    }))
+    let { data: payments, error: payErr } = await supabase
       .from('invoice_payments')
-      .insert({
-        invoice_id: invoiceId,
-        amount: wanted,
-        payment_date: todayStr(),
-        method: 'Credit',
-        reference: 'Credit applied',
-        note: null,
-        created_by: userId || null,
-      })
+      .insert(portionRows)
       .select()
-      .single()
+    // Sequencing (migration 030): if credit_id does not exist yet, the
+    // insert fails whole (nothing written) — retry once without it so
+    // applying credit keeps working in the deploy window, and flag it
+    // so the UI can note the missing link. Deleting one of those rows
+    // later cannot auto-restore the credit (legacy path, C-6).
+    let creditIdMissing = false
+    if (payErr && isNotReadyError(payErr)) {
+      const retry = await supabase
+        .from('invoice_payments')
+        .insert(portionRows.map(({ credit_id, ...rest }) => rest))
+        .select()
+      payments = retry.data
+      payErr = retry.error
+      creditIdMissing = !payErr
+    }
     if (payErr) throw payErr
     const invoice = await sbRecomputeInvoiceBalance(invoiceId)
-    return { payment, invoice, credits: updatedCredits }
+    return { payments: payments || [], payment: (payments || [])[(payments || []).length - 1] || null, invoice, credits: updatedCredits, creditIdMissing }
   } catch (err) {
     if (isNotReadyError(err)) throw notReadyError(AR_NOT_READY)
     throw err
@@ -2309,10 +2446,33 @@ async function sbListCreditRefunds(customerId) {
 function localReceiveCustomerPayment(customerId, fields, allocations, userId) {
   const total = roundCents(Number(fields?.amount) || 0)
   if (!(total > 0)) throw new Error('Enter a payment amount greater than $0.')
-  const rows = (allocations || []).filter((a) => roundCents(Number(a?.amount) || 0) > 0)
-  const allocatedTotal = roundCents(rows.reduce((s, a) => s + roundCents(Number(a.amount) || 0), 0))
+  // Same allocation validation as Supabase (H-1).
+  const rows = []
+  const seen = new Set()
+  for (const a of allocations || []) {
+    const amount = roundCents(Number(a?.amount) || 0)
+    if (!(amount > 0)) throw new Error('Every allocation must be greater than $0.')
+    if (!a?.invoice_id) throw new Error('One of the allocations does not name an invoice.')
+    if (seen.has(a.invoice_id)) throw new Error('The same invoice is allocated twice — combine it into one amount.')
+    seen.add(a.invoice_id)
+    rows.push({ invoice_id: a.invoice_id, amount })
+  }
+  const allocatedTotal = roundCents(rows.reduce((s, a) => s + a.amount, 0))
   if (allocatedTotal > total) {
     throw new Error('Allocations add up to more than the payment — reduce an allocation or raise the payment amount.')
+  }
+  const allInvoices = lsRead(LS_INVOICES, [])
+  for (const a of rows) {
+    const inv = allInvoices.find((r) => r.id === a.invoice_id)
+    if (!inv) throw new Error('One of the allocated invoices was not found.')
+    if (inv.customer_id !== customerId) {
+      throw new Error(`${inv.number || 'One allocated invoice'} belongs to a different customer — allocations can only go to this customer's invoices.`)
+    }
+    if (!ALLOCATABLE_STATUSES.includes(inv.status)) {
+      throw new Error(`${inv.number || 'One allocated invoice'} is ${inv.status === 'Issued' ? 'Open' : inv.status} — payments can only be allocated to open invoices.`)
+    }
+    const invalid = validatePaymentTarget(inv, a.amount, { allowOverpay: fields?.allow_overpay === true })
+    if (invalid) throw new Error(invalid)
   }
   const remainder = roundCents(total - allocatedTotal)
   const groupId = uid()
@@ -2379,27 +2539,19 @@ function localAddCreditMemo(customerId, fields, userId) {
   return credit
 }
 
-function localApplyCredit(invoiceId, amount, userId) {
+function localApplyCredit(invoiceId, amount, userId, options = {}) {
   const wanted = roundCents(Number(amount) || 0)
   if (!(wanted > 0)) throw new Error('Enter a credit amount greater than $0.')
   const inv = lsRead(LS_INVOICES, []).find((r) => r.id === invoiceId)
   if (!inv) throw new Error('Invoice not found.')
   if (!inv.customer_id) throw new Error('This invoice has no customer record, so there is no credit to apply.')
+  const invalid = validatePaymentTarget(inv, wanted, { allowOverpay: options?.allowOverpay === true, kind: 'credit' })
+  if (invalid) throw new Error(invalid)
   const credits = localListCustomerCredits(inv.customer_id)
   const split = creditApplySplit(credits, wanted)
   if (!split.ok) throw new Error(split.error)
-  const payment = {
-    id: uid(),
-    invoice_id: invoiceId,
-    amount: wanted,
-    payment_date: todayStr(),
-    method: 'Credit',
-    reference: 'Credit applied',
-    note: null,
-    created_by: userId || null,
-    created_at: new Date().toISOString(),
-  }
-  lsWrite(LS_INVOICE_PAYMENTS, [payment, ...lsRead(LS_INVOICE_PAYMENTS, [])])
+  // Spend first, then one payment row per credit portion with
+  // credit_id — mirrors Supabase (C-6) so delete restores exactly.
   const all = lsRead(LS_CUSTOMER_CREDITS, [])
   const updatedCredits = []
   for (const s of split.splits) {
@@ -2410,8 +2562,22 @@ function localApplyCredit(invoiceId, amount, userId) {
     }
   }
   lsWrite(LS_CUSTOMER_CREDITS, all)
+  const now = new Date().toISOString()
+  const payments = split.splits.map((s) => ({
+    id: uid(),
+    invoice_id: invoiceId,
+    amount: s.amount,
+    payment_date: todayStr(),
+    method: 'Credit',
+    reference: 'Credit applied',
+    note: null,
+    credit_id: s.credit_id,
+    created_by: userId || null,
+    created_at: now,
+  }))
+  lsWrite(LS_INVOICE_PAYMENTS, [...payments, ...lsRead(LS_INVOICE_PAYMENTS, [])])
   const invoice = localRecomputeInvoiceBalance(invoiceId)
-  return { payment, invoice, credits: updatedCredits }
+  return { payments, payment: payments[payments.length - 1] || null, invoice, credits: updatedCredits, creditIdMissing: false }
 }
 
 function localRefundCredit(creditId, fields, userId) {
@@ -3398,9 +3564,10 @@ export const store = {
   },
 
   // Any active user — applying credit is recording a payment.
-  async applyCredit(invoiceId, amount, userId) {
-    if (!supabaseConfigured) return localApplyCredit(invoiceId, amount, userId)
-    return sbApplyCredit(invoiceId, amount, userId)
+  // options.allowOverpay is the explicit overpay confirm (H-1).
+  async applyCredit(invoiceId, amount, userId, options) {
+    if (!supabaseConfigured) return localApplyCredit(invoiceId, amount, userId, options)
+    return sbApplyCredit(invoiceId, amount, userId, options)
   },
 
   // Admin-only in the app.

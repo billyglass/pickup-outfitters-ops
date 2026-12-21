@@ -627,7 +627,10 @@ export default function Reports({ data, today, userId, onOpenInvoice, onOpenCust
           [
             ...AGING_BUCKETS.map((b) => ['Receivables', agingBucketLabel(b), amt(arAging.buckets[b])]),
             ['Receivables', 'Total open', amt(arAging.total)],
-            ...(arAging.creditsTotal > 0 ? [['Receivables', 'Credits (overpaid)', amt(arAging.creditsTotal)]] : []),
+            ...(arAging.creditsTotal > 0 ? [
+              ['Receivables', 'Credits (overpaid)', amt(arAging.creditsTotal)],
+              ['Receivables', 'Net open after credits', amt(arAging.netTotal)],
+            ] : []),
             ...(apAging ? [
               ...AP_BUCKETS.map((b) => ['Payables', apBucketLabel(b), amt(apAging.buckets[b])]),
               ['Payables', 'Total open', amt(apAging.total)],
@@ -645,7 +648,10 @@ export default function Reports({ data, today, userId, onOpenInvoice, onOpenCust
                 <div className="stat" key={b}><span className="num">${money(arAging.buckets[b])}</span><span className="label">{agingBucketLabel(b)}</span></div>
               ))}
               {arAging.creditsTotal > 0 && (
-                <div className="stat"><span className="num">${money(arAging.creditsTotal)}</span><span className="label">Credits (overpaid)</span></div>
+                <>
+                  <div className="stat"><span className="num">${money(arAging.creditsTotal)}</span><span className="label">Credits (overpaid)</span></div>
+                  <div className="stat"><span className="num">${money(arAging.netTotal)}</span><span className="label">Net open after credits</span></div>
+                </>
               )}
             </div>
             {onJumpTab && <button type="button" className="btn secondary small" onClick={() => onJumpTab('ar')}>Open Receivables →</button>}

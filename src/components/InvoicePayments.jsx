@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { store } from '../lib/store.js'
 import { fmtDate, money, roundCents, todayStr, isCodTicket, invoicePaymentSummary } from '../lib/tickets.js'
 import { totalCreditAvailable } from '../lib/arExtras.js'
@@ -39,6 +39,21 @@ export default function InvoicePayments({ invoice, isAdmin, userId, readOnly, on
   // shown). Loads on mount; pre-migration (028) it just stays hidden.
   const [creditAvail, setCreditAvail] = useState(0)
   const [creditAmount, setCreditAmount] = useState('')
+  const [confirmCreditOverpay, setConfirmCreditOverpay] = useState(null) // { amount, over } or null
+  // Bug hunt H-7 (Dec 21): Enter-key handlers bypassed the busy guard,
+  // so a double-Enter on a slow connection recorded twice. A ref (not
+  // state) closes the same-tick double-submit window too — every money
+  // action here runs through beginSubmit/endSubmit.
+  const submittingRef = useRef(false)
+  const beginSubmit = () => {
+    if (submittingRef.current) return false
+    submittingRef.current = true
+    return true
+  }
+  const endSubmit = () => { submittingRef.current = false }
+  // Default credit amount = min(available, balance) once per invoice
+  // (H-1) so the common case never traps credit on a small invoice.
+  const creditDefaultedForRef = useRef(null)
 
   const invoiceId = invoice?.id
   // A new invoice has no saved total yet — the form's live computed total
@@ -89,27 +104,51 @@ export default function InvoicePayments({ invoice, isAdmin, userId, readOnly, on
 
   useEffect(() => { loadCredit() }, [invoiceId, customerId]) // eslint-disable-line react-hooks/exhaustive-deps
 
-  async function applyCreditNow() {
+  // Default the apply amount to min(available, balance) the first time
+  // credit shows for this invoice (H-1) — typing overrides it freely.
+  useEffect(() => {
+    if (!invoiceId || creditAvail <= 0 || balance <= 0) return
+    if (creditDefaultedForRef.current === invoiceId) return
+    creditDefaultedForRef.current = invoiceId
+    setCreditAmount((cur) => (cur === '' ? Math.min(creditAvail, balance).toFixed(2) : cur))
+  }, [invoiceId, creditAvail, balance])
+
+  async function applyCreditNow(confirmedOverpay = false) {
+    if (busy || submittingRef.current) return
     const amt = roundCents(Number(creditAmount) || 0)
     if (!(amt > 0)) { setError('Enter a credit amount greater than $0.'); return }
     if (amt > creditAvail) { setError('That is more credit than the customer has available.'); return }
+    // Overpaying with credit traps the extra on this invoice (H-1) —
+    // warn with the numbers and ask once, same as a cash overpayment.
+    if (amt > balance && !confirmedOverpay) {
+      setConfirmCreditOverpay({ amount: amt, over: roundCents(amt - balance) })
+      return
+    }
+    if (!beginSubmit()) return
     setError('')
     setBusy(true)
     try {
-      const { payment, invoice: updated } = await store.applyCredit(invoiceId, amt, userId)
-      setPayments((ps) => [payment, ...ps])
+      const result = await store.applyCredit(invoiceId, amt, userId, { allowOverpay: confirmedOverpay })
+      const rows = result.payments?.length ? result.payments : (result.payment ? [result.payment] : [])
+      setPayments((ps) => [...rows, ...ps])
       setCreditAmount('')
-      setSavedMsg(`$${money(amt)} credit applied and saved on ${invoice?.number || 'this invoice'} — no need to hit Save changes.`)
+      setConfirmCreditOverpay(null)
+      setSavedMsg(
+        `$${money(amt)} credit applied and saved on ${invoice?.number || 'this invoice'} — no need to hit Save changes.` +
+        (result.creditIdMissing ? ' (The credit link attaches once the update finishes deploying; until then, deleting this payment will not auto-restore the credit.)' : '')
+      )
       await loadCredit()
-      if (updated && onInvoiceUpdated) onInvoiceUpdated(updated)
+      if (result.invoice && onInvoiceUpdated) onInvoiceUpdated(result.invoice)
     } catch (err) {
       setError(err.message || 'Could not apply the credit.')
     } finally {
       setBusy(false)
+      endSubmit()
     }
   }
 
-  async function doRecord(amountToRecord) {
+  async function doRecord(amountToRecord, confirmedOverpay = false) {
+    if (!beginSubmit()) return
     setError('')
     // New invoice (Nov 25): no id exists yet, so there is no payment row
     // to write. Stage it in the form instead — TicketForm writes staged
@@ -122,12 +161,14 @@ export default function InvoicePayments({ invoice, isAdmin, userId, readOnly, on
         method,
         reference: (reference || '').trim() || null,
         note: (note || '').trim() || null,
+        allow_overpay: confirmedOverpay,
       }])
       setAmount('')
       setReference('')
       setNote('')
       setConfirmOverpay(null)
       setSavedMsg('Payment staged — it will be saved with this invoice when you hit Save.')
+      endSubmit()
       return
     }
     setBusy(true)
@@ -138,6 +179,7 @@ export default function InvoicePayments({ invoice, isAdmin, userId, readOnly, on
         method,
         reference,
         note,
+        allow_overpay: confirmedOverpay,
       }, userId)
       setPayments((ps) => [payment, ...ps])
       setAmount('')
@@ -150,6 +192,7 @@ export default function InvoicePayments({ invoice, isAdmin, userId, readOnly, on
       setError(err.message || 'Could not record payment.')
     } finally {
       setBusy(false)
+      endSubmit()
     }
   }
 
@@ -157,15 +200,19 @@ export default function InvoicePayments({ invoice, isAdmin, userId, readOnly, on
   // (rare — the invoice saved but the payment insert failed). It stays in
   // the form with a Retry; the invoice exists now, so retry is the live path.
   async function retryPending(p) {
+    if (!beginSubmit()) return
     setError('')
     setBusy(true)
     try {
+      // Retry is an explicit, deliberate re-record of a staged payment
+      // the user already entered — it carries the overpay confirm.
       const { payment, invoice: updated } = await store.recordPayment(invoiceId, {
         amount: p.amount,
         payment_date: p.payment_date,
         method: p.method,
         reference: p.reference,
         note: p.note,
+        allow_overpay: true,
       }, userId)
       setPayments((ps) => [payment, ...ps])
       onPendingPaymentsChange?.((pendingPayments || []).filter((x) => x.key !== p.key))
@@ -175,6 +222,7 @@ export default function InvoicePayments({ invoice, isAdmin, userId, readOnly, on
       setError(err.message || 'Could not record payment.')
     } finally {
       setBusy(false)
+      endSubmit()
     }
   }
 
@@ -196,14 +244,15 @@ export default function InvoicePayments({ invoice, isAdmin, userId, readOnly, on
   }
 
   function record() {
+    if (busy || submittingRef.current) return
     const amt = roundCents(Number(amount) || 0)
     if (!(amt > 0)) { setError('Enter a payment amount greater than $0.'); return }
     // Overpayment guard: more than the balance due is allowed (credit
-    // balances are real), but say so with the numbers and ask once. Only
-    // on a saved invoice — while writing a new one the total is still
-    // provisional (lines not finished), so the warning would be noise;
-    // the staged row and the balance shown are the check there.
-    if (invoiceId && amt > balance) {
+    // balances are real), but say so with the numbers and ask once.
+    // Staged payments warn too (H-1) — except while the new invoice
+    // has no total yet (deposit staged before the lines are written),
+    // when the balance is still provisional and the warning is noise.
+    if (amt > balance && (invoiceId || total > 0)) {
       setConfirmOverpay({ amount: amt, over: roundCents(amt - balance) })
       return
     }
@@ -211,15 +260,33 @@ export default function InvoicePayments({ invoice, isAdmin, userId, readOnly, on
   }
 
   async function remove(payment) {
+    if (!beginSubmit()) return
     setError('')
+    setBusy(true)
     try {
-      const { invoice: updated } = await store.deletePayment(payment.id, isAdmin)
+      const result = await store.deletePayment(payment.id, isAdmin)
       setPayments((ps) => ps.filter((p) => p.id !== payment.id))
       setConfirmDeleteId(null)
-      setSavedMsg('Payment deleted — balance updated and saved.')
-      if (updated && onInvoiceUpdated) onInvoiceUpdated(updated)
+      setSavedMsg(
+        result.creditRestored > 0
+          ? `Payment deleted — $${money(result.creditRestored)} credit restored to the customer's account; balance updated and saved.`
+          : result.legacyCredit
+            ? 'Payment deleted — balance updated. Note: this credit payment predates the credit link, so the credit was NOT restored automatically; check the customer\'s credit balance.'
+            : 'Payment deleted — balance updated and saved.'
+      )
+      if (result.invoice && onInvoiceUpdated) onInvoiceUpdated(result.invoice)
+      loadCredit()
     } catch (err) {
+      // C-6 partial failure: payment deleted but credit restore failed —
+      // the store error names the amount; refresh the list so the screen
+      // matches the database either way.
       setError(err.message || 'Delete failed.')
+      setConfirmDeleteId(null)
+      load()
+      if (err.invoice && onInvoiceUpdated) onInvoiceUpdated(err.invoice)
+    } finally {
+      setBusy(false)
+      endSubmit()
     }
   }
 
@@ -248,8 +315,13 @@ export default function InvoicePayments({ invoice, isAdmin, userId, readOnly, on
               {isAdmin && !readOnly ? (
                 confirmDeleteId === p.id ? (
                   <span>
-                    Delete this payment? The balance goes back up.{' '}
-                    <button className="btn danger small" type="button" onClick={() => remove(p)}>Yes, delete</button>{' '}
+                    Delete this payment? The balance goes back up.
+                    {p.method === 'Credit' && p.credit_id
+                      ? ' The credit goes back on the customer\'s account.'
+                      : p.method === 'Credit'
+                        ? ' Warning: this credit payment predates the credit link, so the credit will NOT be restored automatically.'
+                        : ''}{' '}
+                    <button className="btn danger small" type="button" disabled={busy} onClick={() => remove(p)}>Yes, delete</button>{' '}
                     <button className="btn secondary small" type="button" onClick={() => setConfirmDeleteId(null)}>Cancel</button>
                   </span>
                 ) : (
@@ -272,7 +344,10 @@ export default function InvoicePayments({ invoice, isAdmin, userId, readOnly, on
               <div className="row-between">
                 <span><strong>{fmtDate(p.payment_date)}</strong> · ${money(p.amount)} · {p.method || '—'}{p.reference ? ` · #${p.reference}` : ''}{p.note ? ` · ${p.note}` : ''}</span>
                 {invoiceId ? (
-                  <button className="btn small" type="button" disabled={busy} onClick={() => retryPending(p)}>Retry</button>
+                  <span>
+                    <button className="btn small" type="button" disabled={busy} onClick={() => retryPending(p)}>Retry</button>{' '}
+                    <button className="btn secondary small" type="button" disabled={busy} onClick={() => removePending(p.key)}>Remove</button>
+                  </span>
                 ) : (
                   <button className="btn secondary small" type="button" onClick={() => removePending(p.key)}>Remove</button>
                 )}
@@ -289,20 +364,30 @@ export default function InvoicePayments({ invoice, isAdmin, userId, readOnly, on
               <input
                 type="number" min="0" step="0.01" placeholder="0.00" style={{ width: 140 }}
                 value={creditAmount}
-                onChange={(e) => { setCreditAmount(e.target.value); setSavedMsg('') }}
+                onChange={(e) => { setCreditAmount(e.target.value); setConfirmCreditOverpay(null); setSavedMsg('') }}
                 onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); applyCreditNow() } }}
               />
             </div>
-            <button className="btn secondary" type="button" disabled={busy || !(Number(creditAmount) > 0)} onClick={applyCreditNow}>
-              {busy ? 'Applying…' : 'Apply credit'}
-            </button>
+            {!confirmCreditOverpay && (
+              <button className="btn secondary" type="button" disabled={busy || !(Number(creditAmount) > 0)} onClick={() => applyCreditNow()}>
+                {busy ? 'Applying…' : 'Apply credit'}
+              </button>
+            )}
             {balance > 0 && (
               <button className="btn secondary small" type="button"
-                onClick={() => setCreditAmount(Math.min(creditAvail, balance).toFixed(2))}>
+                onClick={() => { setCreditAmount(Math.min(creditAvail, balance).toFixed(2)); setConfirmCreditOverpay(null) }}>
                 Fill {balance <= creditAvail ? 'balance' : 'all credit'}
               </button>
             )}
           </div>
+          {confirmCreditOverpay && (
+            <div className="warn" style={{ marginTop: 12 }}>
+              This applies ${money(confirmCreditOverpay.over)} more credit than the balance due of ${money(balance)} —
+              the extra stays trapped on this invoice as an overpayment.{' '}
+              <button className="btn small" type="button" disabled={busy} onClick={() => applyCreditNow(true)}>{busy ? 'Applying…' : 'Apply it anyway'}</button>{' '}
+              <button className="btn secondary small" type="button" onClick={() => setConfirmCreditOverpay(null)}>Cancel</button>
+            </div>
+          )}
         </div>
       )}
       {canRecord && (
@@ -367,7 +452,7 @@ export default function InvoicePayments({ invoice, isAdmin, userId, readOnly, on
             <div className="warn" style={{ marginTop: 12 }}>
               This is ${money(confirmOverpay.over)} more than the balance due of ${money(balance)}.
               The balance will show as overpaid.{' '}
-              <button className="btn small" type="button" disabled={busy} onClick={() => doRecord(confirmOverpay.amount)}>{busy ? 'Recording…' : 'Record it anyway'}</button>{' '}
+              <button className="btn small" type="button" disabled={busy} onClick={() => doRecord(confirmOverpay.amount, true)}>{busy ? 'Recording…' : 'Record it anyway'}</button>{' '}
               <button className="btn secondary small" type="button" onClick={() => setConfirmOverpay(null)}>Cancel</button>
             </div>
           )}

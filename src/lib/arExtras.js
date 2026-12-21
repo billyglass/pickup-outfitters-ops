@@ -6,8 +6,8 @@
 // applied to an invoice or refunded. Pure functions only — the store
 // layer (Supabase + local) and the components share this math so it can
 // never drift between backends.
-import { roundCents } from './tickets.js'
-import { agingBucket, daysBetween } from './arAging.js'
+import { money, roundCents } from './tickets.js'
+import { agingBucket, daysBetween, OVERPAYMENT_CREDIT_STATUSES } from './arAging.js'
 
 // An invoice can take an allocation / credit application when it is a
 // live receivable with money still owed: Open (Issued), Billed, or
@@ -172,13 +172,84 @@ export function creditApplySplit(credits, amount) {
   return { ok: true, error: '', splits, shortfall: 0 }
 }
 
+// --- Overpayment credit (bug hunt C-11) -----------------------------------
+// Money a customer overpaid on a live invoice sits as a negative
+// balance_due on that invoice (status Paid). It is real customer money
+// and must net against what they owe everywhere the position is shown —
+// statement, profile Money section, Receivables, Reports — even though
+// moving it to another invoice stays a manual Admin action (credit
+// memo). Display-only: nothing here moves data. Draft/Void excluded,
+// matching agingSummary's creditsTotal.
+export function overpaymentCreditForCustomer(invoices, customerId) {
+  if (!customerId) return 0
+  let total = 0
+  for (const inv of invoices || []) {
+    if (inv.customer_id !== customerId) continue
+    if (!OVERPAYMENT_CREDIT_STATUSES.includes(inv.status)) continue
+    const bal = invoiceBalance(inv)
+    if (bal < 0) total = roundCents(total - bal)
+  }
+  return total
+}
+
+// --- Store-level payment validation (bug hunt H-1) ------------------------
+// The UI warns; the store enforces. One check shared by recordPayment,
+// receiveCustomerPayment allocations, and applyCredit so no caller can
+// put money on a closed invoice or overpay one silently. Returns a
+// plain-language error string, or null when the payment may proceed.
+//   - Void: never, for anyone. Corrections go through delete/void.
+//   - Paid: only with an explicit overpay confirm (allowOverpay) —
+//     that is how a deliberate overpayment becomes visible credit.
+//     Without the flag it is rejected, so a stale form or a retry
+//     cannot quietly pile money onto a settled invoice.
+//   - Amount above the balance: same explicit-confirm rule.
+// `kind` is 'payment' or 'credit' for the wording.
+export function validatePaymentTarget(invoice, amount, { allowOverpay = false, kind = 'payment' } = {}) {
+  const amt = roundCents(Number(amount) || 0)
+  if (!(amt > 0)) {
+    return kind === 'credit' ? 'Enter a credit amount greater than $0.' : 'Enter a payment amount greater than $0.'
+  }
+  if (!invoice) return 'Invoice not found.'
+  const name = invoice.number || 'This invoice'
+  if (invoice.status === 'Void') {
+    return kind === 'credit'
+      ? `${name} is void — credit cannot be applied to it.`
+      : `${name} is void — payments cannot be recorded on it.`
+  }
+  if (invoice.status === 'Paid' && !allowOverpay) {
+    return kind === 'credit'
+      ? `${name} is already paid in full — there is no balance to apply credit to.`
+      : `${name} is already paid in full — payments cannot be recorded on it. Delete a payment first if a correction is needed.`
+  }
+  const balance = invoiceBalance(invoice)
+  if (amt > balance && !allowOverpay) {
+    return kind === 'credit'
+      ? `That is $${money(roundCents(amt - balance))} more than the balance due of $${money(balance)} on ${name} — the extra credit would be trapped on this invoice. Confirm the overpayment to apply it anyway.`
+      : `That is $${money(roundCents(amt - balance))} more than the balance due of $${money(balance)} on ${name}. Confirm the overpayment to record it anyway.`
+  }
+  return null
+}
+
+// Paid-so-far from a payments query (bug hunt C-10): a failed lookup
+// must abort the save, never read as "$0 paid" — deriving balance and
+// status from a phantom $0 resurrects a paid invoice's full balance.
+// Throws the plain-language abort message on any query error.
+export function paidSoFarOrThrow(result) {
+  if (!result || result.error) {
+    throw new Error("Couldn't verify payments on this invoice — nothing was saved. Try again in a moment.")
+  }
+  return roundCents((result.data || []).reduce((s, p) => s + (Number(p.amount) || 0), 0))
+}
+
 // --- Statements -----------------------------------------------------------
 // Totals for a customer statement: the total balance due across the
-// open invoices, and the aging summary behind it. Buckets match the
-// Receivables report (arAging); 'not-billed' is carried too so the
-// summary always reconciles to the total — the statement only prints
-// that line when it is non-zero.
-export function statementTotals(openInvoices, today) {
+// open invoices, the aging summary behind it, and the net due after
+// credit on account and overpayment credit (C-11) — the statement must
+// reconcile: open balances − credits − overpayments = net due.
+// Buckets match the Receivables report (arAging); 'not-billed' is
+// carried too so the summary always reconciles to the total — the
+// statement only prints that line when it is non-zero.
+export function statementTotals(openInvoices, today, { creditOnAccount = 0, overpaymentCredit = 0 } = {}) {
   const buckets = { 'not-billed': 0, current: 0, '1-30': 0, '31-60': 0, '61-90': 0, '90+': 0 }
   let totalBalance = 0
   for (const inv of openInvoices || []) {
@@ -188,7 +259,15 @@ export function statementTotals(openInvoices, today) {
     buckets[b] = roundCents(buckets[b] + bal)
     totalBalance = roundCents(totalBalance + bal)
   }
-  return { totalBalance, buckets }
+  const credit = roundCents(Number(creditOnAccount) || 0)
+  const overpaid = roundCents(Number(overpaymentCredit) || 0)
+  return {
+    totalBalance,
+    buckets,
+    creditOnAccount: credit,
+    overpaymentCredit: overpaid,
+    netDue: roundCents(totalBalance - credit - overpaid),
+  }
 }
 
 // Payments received in the last N days (statement activity), newest

@@ -482,6 +482,11 @@ create index if not exists invoice_lines_desc_trgm_idx
 -- invoices (Receive payment on the customer profile) is one row per
 -- invoice, all sharing a group id. Counter deposits, staged payments,
 -- and credit applications carry no group (null).
+-- credit_id (migration 030, added below after customer_credits exists):
+-- a method='Credit' row names the credit it spent — one row per credit
+-- portion when an application spans credits — so deleting the payment
+-- restores exactly that credit (bug hunt C-6). Null on every other
+-- payment, and on Credit payments written before migration 030.
 create table if not exists public.invoice_payments (
   id uuid primary key default gen_random_uuid(),
   invoice_id uuid not null references public.invoices (id) on delete cascade,
@@ -540,6 +545,15 @@ alter table public.customer_credits drop constraint if exists customer_credits_a
 alter table public.customer_credits add constraint customer_credits_amounts_check
   check (amount > 0 and amount_used >= 0 and refunded_amount >= 0
          and amount_used + refunded_amount <= amount + 0.005);
+
+-- invoice_payments.credit_id (migration 030, bug hunt C-6): added here,
+-- after customer_credits exists, because the FK points at it. No ON
+-- DELETE action: a credit with applied payments cannot be deleted out
+-- from under them (the app voids credits, never deletes them).
+alter table public.invoice_payments
+  add column if not exists credit_id uuid references public.customer_credits (id);
+create index if not exists invoice_payments_credit_idx
+  on public.invoice_payments (credit_id);
 
 -- ---------------------------------------------------------------------------
 -- payments / payment_allocations (Phase 3 scaffolding — Admin-only
