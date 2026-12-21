@@ -1,16 +1,24 @@
-# QuickBooks customer import — accounts receivable
+# QuickBooks imports — customers, vendors, open balances
 
-Phase 1 imports **customers only** (for accounts receivable). No invoices,
-no balances, no payments are imported in Phase 1. That is deliberate:
-importing open balances without the underlying invoices would create
-receivables that don't tie to any ticket. Open invoice balances are a
-Phase 3 import, once invoices exist in this system.
+Three CSV imports, all Admin-only, all preview-first (nothing imports
+until you review the preview and click Import):
 
-No live QuickBooks API / OAuth is built in Phase 1. Export a CSV from
-QuickBooks, upload it in the app (Admin → Import), review the preview,
-then import the rows you select.
+1. **Customers** — Admin → Import tab.
+2. **Open balances** (open invoices) — Admin → Import tab, below customers.
+3. **Vendors** — Payables tab → Vendors → **Import vendors**.
 
-## Template
+No live QuickBooks API / OAuth — export a CSV from QuickBooks, upload it
+in the app, review, import. QuickBooks Online's own export column names
+are accepted as-is for vendors and open balances, so usually there is no
+spreadsheet renaming step. Re-importing the same file is safe: duplicate
+customers/vendors are flagged and unchecked, duplicate invoice numbers
+are skipped.
+
+---
+
+## 1. Customers
+
+### Template
 
 Download the template from the Import screen, or use these headers:
 
@@ -20,9 +28,11 @@ Company, Contact, Phone, Email, Billing Address, Billing City, Billing State, Bi
 
 - `Company` — required. This is the customer record name.
 - `Tax Exempt` — `Yes` / `No` (also accepts Y, True, 1).
-- `Terms` — e.g. `Net 30`. Blank defaults to `Net 30`.
+- `Terms` — e.g. `Net 30`. Blank defaults to COD (the shop default);
+  set fleet accounts to their real terms on the customer profile after
+  import, or fill the column in the spreadsheet.
 
-## QuickBooks Online — export customers
+### QuickBooks Online — export customers
 
 1. QuickBooks Online → Sales → Customers (or Customers & leads).
 2. Click the gear / export icon → **Export to Excel** (or Export).
@@ -53,7 +63,7 @@ Notes:
 - If a customer has multiple contacts, put the main one on the row.
   Extra contacts can be added in the app after import.
 
-## QuickBooks Desktop — export customers
+### QuickBooks Desktop — export customers
 
 1. QuickBooks Desktop → Customers → Customer Center.
 2. Select the customers to export (or all), then **Excel → Export Customer List**,
@@ -83,7 +93,7 @@ Notes:
 - Desktop IIF files are **not** CSV — do not upload an `.iif` file.
   Export to Excel first, then save as CSV.
 
-## Duplicate detection (preview, before anything is imported)
+### Duplicate detection (preview, before anything is imported)
 
 A row is flagged in the preview if:
 - the Company name already exists (case-insensitive), or
@@ -95,12 +105,135 @@ import it if it is genuinely a second location / second contact — the
 flag is a warning, not a block. Nothing is imported until you click
 "Import selected customers".
 
-## After import
+---
 
-- Check a few customers in Customers → open the record → confirm the
-  contact and billing address came through.
+## 2. Open balances (open invoices)
+
+Imports every unpaid invoice as a real invoice here — same QuickBooks
+number, same dates, same open balance — so Receivables and aging tie to
+tickets, never to a lump balance. Already-paid invoices are **not**
+imported (open balance must be greater than $0).
+
+### Template
+
+Download the template from the Import screen, or use these headers:
+
+```
+Customer, Invoice No, Date, Due Date, Terms, Amount, Open Balance, Memo
+```
+
+- `Customer` — must match a customer already in the app (company name,
+  or a contact's name), or you choose **Create customer** per row in the
+  preview. Import customers first (section 1) for the cleanest match.
+- `Invoice No` — kept exactly as QuickBooks has it (`1042` stays
+  `1042` — that is the number the customer references). The app's own
+  INV- sequence skips taken numbers, so it can never collide later.
+- `Amount` — the full invoice total. `Open Balance` — what is still
+  owed. If part was already collected in QuickBooks, the invoice comes
+  in **Partially Paid** with one "Prior payments imported from
+  QuickBooks" payment row for the difference. If nothing was collected,
+  it comes in **Billed**.
+- `Due Date` — optional; blank means invoice date + terms. COD invoices
+  get no due date.
+- `Terms` — optional; blank means the customer's profile terms, else
+  Net 30.
+- `Memo` — becomes the invoice's single line description (tax is
+  already inside the imported total, so the line is non-taxable and
+  nothing is re-taxed). Blank means "Imported from QuickBooks".
+
+### QuickBooks Online — export open invoices
+
+1. QuickBooks Online → Reports → **Accounts Receivable Aging Detail**
+   (or Sales → Invoices, filtered to Open / Overdue).
+2. Set the report date to today. Aging Detail mixes in payments and
+   credit memos — the import excludes those rows automatically and
+   tells you how many it excluded.
+3. **Export to Excel** (or Export → Export to CSV where offered).
+4. Save as **CSV** and upload in the app: Admin → Import → Import open
+   balances → Choose CSV file.
+
+QBO's columns are recognized as-is:
+
+| QBO export column | Import field |
+|---|---|
+| Customer | Customer |
+| Num / Invoice No. | Invoice No |
+| Date | Date |
+| Due Date | Due Date |
+| Terms | Terms |
+| Amount | Amount |
+| Open Balance | Open Balance |
+| Memo / Description | Memo |
+| Transaction Type | only `Invoice` rows import |
+
+### Preview statuses
+
+- **Ready** — customer matched; checked for import.
+- **Customer not found** — choose **Skip** (default) or **Create
+  customer** (Retail, terms from the row or Net 30) per row.
+- **Duplicate invoice number** — that number is already on an invoice
+  here (or was, before a renumber); skipped. This is what makes
+  re-importing the same file safe.
+- **Bad row** — missing customer/number, unparseable date or amount,
+  open balance over the invoice amount, or open balance $0. Fix it in
+  QuickBooks or the spreadsheet and re-upload.
+
+After import, the summary shows how many invoices and how much open
+balance came in; the invoices appear in Invoices, Receivables, and
+aging immediately.
+
+---
+
+## 3. Vendors
+
+### Template
+
+Download the template from the Payables tab (Import vendors), or use
+these headers:
+
+```
+Company, Contact, Phone, Email, Address, City, State, ZIP, Terms, Tax ID, 1099
+```
+
+- `Company` — required, the vendor record name.
+- `Terms` — e.g. `Net 30`. Blank defaults to Net 30.
+- `1099` — `Yes` / `No` (also accepts Y, True, 1).
+
+### QuickBooks Online — export vendors
+
+1. QuickBooks Online → Expenses → Vendors.
+2. Click the export icon → **Export to Excel** (or Export).
+3. Save as **CSV** and upload in the app: Payables tab → Vendors →
+   **Import vendors** → Choose CSV file.
+
+QBO's columns are recognized as-is:
+
+| QBO export column | Import field |
+|---|---|
+| Vendor / Display Name | Company |
+| Primary Contact / Contact Name | Contact |
+| Phone Number | Phone |
+| Email Address | Email |
+| Billing Address / Address | Address |
+| Billing City / City | City |
+| Billing State / State | State |
+| Postal Code / ZIP | ZIP |
+| Payment Terms / Terms | Terms |
+| EIN / Tax ID | Tax ID |
+| Track 1099 / 1099 | 1099 |
+
+A vendor whose name already exists here (active or inactive) is flagged
+in the preview and unchecked by default — importing the same file twice
+adds nothing the second time. Vendor **bills** are not imported; enter
+open bills on the Payables tab after the vendors are in.
+
+---
+
+## After importing
+
+- Check a few records: Customers → open the record; Invoices → open an
+  imported invoice and confirm the balance; Payables → Vendors.
 - Add vehicles for each customer (Vehicles tab) — QuickBooks does not
   carry VIN / fleet-unit data, so vehicles are entered here.
-- Open balances / unpaid invoices are **not** imported in Phase 1.
-  Keep them in QuickBooks until the Phase 3 receivables import, and
-  keep QuickBooks as the system of record for money until then.
+- Flip fleet customers from Retail to Fleet on their profiles, and set
+  real terms on any profile that came in as COD.

@@ -15,6 +15,7 @@ import CustomerMoney from './components/CustomerMoney.jsx'
 import CustomerStatement from './components/CustomerStatement.jsx'
 import VehicleForm from './components/VehicleForm.jsx'
 import ImportCustomers from './components/ImportCustomers.jsx'
+import ImportOpenBalances from './components/ImportOpenBalances.jsx'
 import Quotes from './components/Quotes.jsx'
 import Invoices from './components/Invoices.jsx'
 import Products from './components/Products.jsx'
@@ -1101,12 +1102,21 @@ export default function App() {
           </Placeholder>
         )}
         {tab === 'import' && isAdmin && (
-          <ImportCustomers
-            existingCustomers={data.customers}
-            existingContacts={data.contacts}
-            userId={user?.id}
-            onImported={loadData}
-          />
+          <>
+            <ImportCustomers
+              existingCustomers={data.customers}
+              existingContacts={data.contacts}
+              userId={user?.id}
+              onImported={loadData}
+            />
+            <ImportOpenBalances
+              customers={data.customers}
+              contacts={data.contacts}
+              invoices={data.invoices}
+              userId={user?.id}
+              onImported={loadData}
+            />
+          </>
         )}
         {tab === 'settings' && isAdmin && (
           <CollapsibleCard id="settings" userId={user?.id} title="Settings (Admin only)" label="Settings">

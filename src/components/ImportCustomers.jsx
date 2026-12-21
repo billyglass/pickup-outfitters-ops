@@ -79,8 +79,8 @@ export default function ImportCustomers({ existingCustomers, existingContacts, u
       <p className="muted">
         Admin only. Export customers from QuickBooks as a CSV, upload it here,
         review the preview, then import. Duplicates are flagged — they are
-        unchecked by default, not imported silently. No invoices are imported
-        in Phase 1; this is customers only, for accounts receivable.
+        unchecked by default, not imported silently. Customers only here —
+        open invoice balances import separately below.
       </p>
       <div className="row">
         <button className="btn secondary" type="button" onClick={downloadQbTemplate}>

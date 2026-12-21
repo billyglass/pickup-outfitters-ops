@@ -2882,6 +2882,259 @@ function localDeleteBillPayment(paymentId, billId) {
   return { bill }
 }
 
+// --- QuickBooks imports: vendors + open balances (Phase 3, Dec 21) --------
+// Vendor import writes through the normal saveVendor path, one row at a
+// time, and reports per-row results — one bad row never sinks the file.
+// Open-balance import creates each invoice whole (header + one line +
+// prior-payments row when part was already collected in QuickBooks) with
+// the QuickBooks number stored exactly as given; no sequence number is
+// burned, and next_invoice_number() skips taken INV- numbers so a later
+// automatic number can never collide. Duplicate numbers (current or
+// previous_numbers) are re-checked at write time, so re-importing the
+// same file imports nothing twice. A row that fails partway is rolled
+// back (invoice deleted, lines/payments cascade) — never half-imported.
+async function sbImportVendors(vendors) {
+  const results = []
+  for (const vendor of vendors || []) {
+    try {
+      const saved = await sbSaveVendor(vendor)
+      results.push({ ok: true, company: saved.company, vendor: saved })
+    } catch (err) {
+      results.push({ ok: false, company: vendor?.company || '', error: err.message || 'Could not import vendor.' })
+    }
+  }
+  return results
+}
+
+function localImportVendors(vendors) {
+  const results = []
+  for (const vendor of vendors || []) {
+    try {
+      const saved = localSaveVendor(vendor)
+      results.push({ ok: true, company: saved.company, vendor: saved })
+    } catch (err) {
+      results.push({ ok: false, company: vendor?.company || '', error: err.message || 'Could not import vendor.' })
+    }
+  }
+  return results
+}
+
+// rows: prepared by the preview — { customer_id } for a matched customer
+// or { createCustomer: { company, payment_terms } } for a new one, plus
+// number / date / due_date / payment_terms / amount / balance / memo /
+// status / paidAlready (deriveImportedInvoice in imports.js).
+async function sbImportOpenInvoices(rows, userId) {
+  const results = []
+  // Numbers already on file (current + previous), checked once up front
+  // and extended as rows import, so duplicates inside the file itself
+  // are caught too.
+  const { data: existing, error: exErr } = await supabase
+    .from('invoices').select('number, previous_numbers')
+  if (exErr) throw exErr
+  const taken = new Set()
+  for (const inv of existing || []) {
+    taken.add(String(inv.number || '').trim().toLowerCase())
+    for (const n of inv.previous_numbers || []) taken.add(String(n || '').trim().toLowerCase())
+  }
+  // Customers created during this run, by name — two invoices for the
+  // same new customer create one customer record, not two.
+  const createdCustomers = new Map()
+  for (const row of rows || []) {
+    const numberKey = String(row.number || '').trim().toLowerCase()
+    if (!numberKey || taken.has(numberKey)) {
+      results.push({ ok: false, number: row.number || '', balance: row.balance, error: 'Duplicate invoice number — skipped.' })
+      continue
+    }
+    let invoiceId = null
+    try {
+      let customerId = row.customer_id || null
+      if (!customerId && row.createCustomer) {
+        const key = String(row.createCustomer.company || '').trim().toLowerCase()
+        if (createdCustomers.has(key)) {
+          customerId = createdCustomers.get(key).id
+        } else {
+          const { data: cust, error: custErr } = await supabase
+            .from('customers')
+            .insert({
+              company: row.createCustomer.company,
+              customer_type: 'Retail',
+              tax_exempt: false,
+              payment_terms: row.createCustomer.payment_terms || 'Net 30',
+            })
+            .select()
+            .single()
+          if (custErr) throw custErr
+          createdCustomers.set(key, cust)
+          customerId = cust.id
+        }
+      }
+      if (!customerId) throw new Error('No customer for this invoice.')
+      // Snapshot built the same way a normal ticket save builds it.
+      const [{ data: cust }, { data: contacts }, { data: addresses }] = await Promise.all([
+        supabase.from('customers').select('*').eq('id', customerId).single(),
+        supabase.from('contacts').select('*').eq('customer_id', customerId),
+        supabase.from('customer_addresses').select('*').eq('customer_id', customerId),
+      ])
+      const amount = roundCents(Number(row.amount) || 0)
+      const balance = roundCents(Number(row.balance) || 0)
+      const { data: invoice, error: invErr } = await supabase
+        .from('invoices')
+        .insert({
+          number: row.number,
+          customer_id: customerId,
+          vehicle_id: null,
+          salesperson_ids: [], // imported history is attributed to nobody
+          status: row.status,
+          issue_date: row.date,
+          due_date: row.due_date || null,
+          po_number: null,
+          payment_terms: row.payment_terms || 'Net 30',
+          customer_notes: null,
+          internal_notes: 'Imported from QuickBooks (open balance)',
+          customer_snapshot: customerSnapshot(cust, contacts || [], addresses || []),
+          vehicle_snapshot: null,
+          labor_lump: 0,
+          subtotal: amount,
+          tax_total: 0, // tax is already inside the imported total
+          total: amount,
+          balance_due: balance,
+          created_by: userId || null,
+        })
+        .select()
+        .single()
+      if (invErr) throw invErr
+      invoiceId = invoice.id
+      const line = cleanLinePayload(
+        { description: row.memo || 'Imported from QuickBooks', quantity: 1, unit_price: amount, labor_amount: 0, taxable: false },
+        invoiceId, 'invoice_id', 0
+      )
+      const { error: lineErr } = await supabase.from('invoice_lines').insert(line)
+      if (lineErr) throw lineErr
+      const paidAlready = roundCents(amount - balance)
+      if (paidAlready > 0) {
+        const { error: payErr } = await supabase.from('invoice_payments').insert({
+          invoice_id: invoiceId,
+          amount: paidAlready,
+          payment_date: row.date,
+          method: 'Other',
+          reference: 'QuickBooks import',
+          note: 'Prior payments imported from QuickBooks',
+          created_by: userId || null,
+        })
+        if (payErr) throw payErr
+      }
+      taken.add(numberKey)
+      results.push({ ok: true, number: row.number, balance, invoiceId })
+    } catch (err) {
+      // Roll the row back whole — a half-imported invoice (no line, or a
+      // balance with no prior-payments row behind it) is worse than a
+      // reported failure Bill can re-run.
+      if (invoiceId) {
+        try { await supabase.from('invoices').delete().eq('id', invoiceId) } catch { /* reported below either way */ }
+      }
+      results.push({ ok: false, number: row.number || '', balance: row.balance, error: err.message || 'Could not import invoice.' })
+    }
+  }
+  return results
+}
+
+function localImportOpenInvoices(rows, userId) {
+  const results = []
+  const customers = lsRead(LS_CUSTOMERS, [])
+  const invoices = lsRead(LS_INVOICES, [])
+  const payments = lsRead(LS_INVOICE_PAYMENTS, [])
+  const taken = new Set()
+  for (const inv of invoices) {
+    taken.add(String(inv.number || '').trim().toLowerCase())
+    for (const n of inv.previous_numbers || []) taken.add(String(n || '').trim().toLowerCase())
+  }
+  const createdCustomers = new Map()
+  const now = new Date().toISOString()
+  for (const row of rows || []) {
+    const numberKey = String(row.number || '').trim().toLowerCase()
+    if (!numberKey || taken.has(numberKey)) {
+      results.push({ ok: false, number: row.number || '', balance: row.balance, error: 'Duplicate invoice number — skipped.' })
+      continue
+    }
+    try {
+      let customer = customers.find((c) => c.id === row.customer_id) || null
+      if (!customer && row.createCustomer) {
+        const key = String(row.createCustomer.company || '').trim().toLowerCase()
+        customer = createdCustomers.get(key) || null
+        if (!customer) {
+          customer = {
+            id: uid(), company: row.createCustomer.company, customer_type: 'Retail',
+            tax_exempt: false, payment_terms: row.createCustomer.payment_terms || 'Net 30',
+            po_requirements: '', version: 1, created_at: now, updated_at: now,
+          }
+          customers.unshift(customer)
+          createdCustomers.set(key, customer)
+        }
+      }
+      if (!customer) throw new Error('No customer for this invoice.')
+      const amount = roundCents(Number(row.amount) || 0)
+      const balance = roundCents(Number(row.balance) || 0)
+      const invoiceId = uid()
+      const line = {
+        ...cleanLinePayload(
+          { description: row.memo || 'Imported from QuickBooks', quantity: 1, unit_price: amount, labor_amount: 0, taxable: false },
+          invoiceId, 'invoice_id', 0
+        ),
+        id: uid(),
+      }
+      invoices.unshift({
+        id: invoiceId,
+        number: row.number,
+        previous_numbers: [],
+        customer_id: customer.id,
+        vehicle_id: null,
+        salesperson_ids: [],
+        status: row.status,
+        issue_date: row.date,
+        due_date: row.due_date || null,
+        po_number: null,
+        payment_terms: row.payment_terms || 'Net 30',
+        customer_notes: null,
+        internal_notes: 'Imported from QuickBooks (open balance)',
+        customer_snapshot: customerSnapshot(customer, [], []),
+        vehicle_snapshot: null,
+        labor_lump: 0,
+        subtotal: amount,
+        tax_total: 0,
+        total: amount,
+        balance_due: balance,
+        lines: [line],
+        version: 1,
+        created_by: userId || null,
+        created_at: now,
+        updated_at: now,
+      })
+      const paidAlready = roundCents(amount - balance)
+      if (paidAlready > 0) {
+        payments.unshift({
+          id: uid(),
+          invoice_id: invoiceId,
+          amount: paidAlready,
+          payment_date: row.date,
+          method: 'Other',
+          reference: 'QuickBooks import',
+          note: 'Prior payments imported from QuickBooks',
+          created_by: userId || null,
+          created_at: now,
+        })
+      }
+      taken.add(numberKey)
+      results.push({ ok: true, number: row.number, balance, invoiceId })
+    } catch (err) {
+      results.push({ ok: false, number: row.number || '', balance: row.balance, error: err.message || 'Could not import invoice.' })
+    }
+  }
+  lsWrite(LS_CUSTOMERS, customers)
+  lsWrite(LS_INVOICES, invoices)
+  lsWrite(LS_INVOICE_PAYMENTS, payments)
+  return results
+}
+
 export const store = {
   configured: supabaseConfigured,
 
@@ -3418,6 +3671,21 @@ export const store = {
       created.push(data)
     }
     return created
+  },
+
+  // QuickBooks vendor import (Payables tab, Admin-only): writes through
+  // the normal saveVendor path; per-row results, never all-or-nothing.
+  async importVendors(vendors) {
+    if (!supabaseConfigured) return localImportVendors(vendors)
+    return sbImportVendors(vendors)
+  },
+
+  // QuickBooks open-balance import (Import tab, Admin-only): creates
+  // each open invoice whole with its QuickBooks number; per-row results
+  // with duplicate numbers skipped, so re-running a file is safe.
+  async importOpenInvoices(rows, userId) {
+    if (!supabaseConfigured) return localImportOpenInvoices(rows, userId)
+    return sbImportOpenInvoices(rows, userId)
   },
 
   // --- Accounts payable (Phase 3, Dec 21) ---

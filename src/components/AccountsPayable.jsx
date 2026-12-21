@@ -10,6 +10,7 @@ import { downloadCsv } from '../lib/csv.js'
 import { formatPhone, phoneMatches } from '../lib/phones.js'
 import ComboBox from './ComboBox.jsx'
 import CollapsibleCard from './CollapsibleCard.jsx'
+import ImportVendors from './ImportVendors.jsx'
 
 // Accounts payable (Phase 3, Dec 21) — vendor bills, Admin-only end to
 // end (the App.jsx gate plus is_admin() RLS on every AP table; Sales
@@ -668,6 +669,7 @@ export default function AccountsPayable({ data, today, userId }) {
   const [fBucket, setFBucket] = useState('')
   const [fSearch, setFSearch] = useState('')
   const [vendorSearch, setVendorSearch] = useState('')
+  const [showVendorImport, setShowVendorImport] = useState(false)
 
   async function load() {
     setLoading(true)
@@ -1052,16 +1054,26 @@ export default function AccountsPayable({ data, today, userId }) {
         title={<>Vendors ({vendors.length})</>}
         label="Vendors"
         headerExtra={(
-          <button type="button" className="btn small" onClick={() => { setEditingVendor(null); setVendorReturn('list'); setScreen('vendor') }}>+ New vendor</button>
+          <>
+            <button type="button" className="btn secondary small" onClick={() => setShowVendorImport((s) => !s)}>Import vendors</button>
+            <button type="button" className="btn small" onClick={() => { setEditingVendor(null); setVendorReturn('list'); setScreen('vendor') }}>+ New vendor</button>
+          </>
         )}
       >
+        {showVendorImport && (
+          <ImportVendors
+            existingVendors={vendors}
+            onImported={load}
+            onClose={() => setShowVendorImport(false)}
+          />
+        )}
         <input
           value={vendorSearch} onChange={(e) => setVendorSearch(e.target.value)}
           placeholder="Search vendors by name, contact, phone, or email…" aria-label="Search vendors"
           style={{ marginTop: 4 }}
         />
         {vendors.length === 0 ? (
-          <p className="muted">No vendors yet — add the first one with the + New vendor button. Their terms set each bill&apos;s due date automatically.</p>
+          <p className="muted">No vendors yet — add the first one with the + New vendor button, or bring them over from QuickBooks with Import vendors. Their terms set each bill&apos;s due date automatically.</p>
         ) : filteredVendors.length === 0 ? (
           <p className="muted">No vendors match that search.</p>
         ) : (
