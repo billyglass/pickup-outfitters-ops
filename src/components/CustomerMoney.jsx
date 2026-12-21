@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { store } from '../lib/store.js'
+import { store, stableActionKey, clearActionKey } from '../lib/store.js'
 import { fmtDate, money, roundCents, todayStr, displayInvoiceStatus } from '../lib/tickets.js'
 import {
   openInvoicesForCustomer, autoAllocateOldestFirst, validateAllocations,
@@ -32,6 +32,10 @@ export default function CustomerMoney({ customer, invoices, userId, onReload }) 
   // button cannot (state updates are async) — every money action here
   // runs through beginSubmit/endSubmit.
   const submittingRef = useRef(false)
+  // Batch 3 idempotency keys, held across retries of the same payload.
+  const receiveKeyRef = useRef(null)
+  const applyKeyRef = useRef(null)
+  const refundKeyRef = useRef(null)
   const beginSubmit = () => {
     if (submittingRef.current) return false
     submittingRef.current = true
@@ -159,7 +163,13 @@ export default function CustomerMoney({ customer, invoices, userId, onReload }) 
         // The over-allocation confirm above is the explicit overpay
         // confirm the store now requires (H-1).
         allow_overpay: !!confirmOverAlloc,
-      }, allocations, userId)
+      }, allocations, userId, {
+        idempotencyKey: stableActionKey(receiveKeyRef, JSON.stringify({
+          customerId: customer.id, recvTotal, recvDate, recvMethod,
+          recvReference, recvNote, allocations, over: !!confirmOverAlloc,
+        })),
+      })
+      clearActionKey(receiveKeyRef)
       const parts = []
       if (result.payments.length) {
         parts.push(`$${money(allocatedTotal)} applied to ${result.payments.length} invoice${result.payments.length === 1 ? '' : 's'}`)
@@ -228,7 +238,11 @@ export default function CustomerMoney({ customer, invoices, userId, onReload }) 
     if (!beginSubmit()) return
     setBusy(true)
     try {
-      const result = await store.applyCredit(applyInvoiceId, amount, userId, { allowOverpay: confirmedOverpay })
+      const result = await store.applyCredit(applyInvoiceId, amount, userId, {
+        allowOverpay: confirmedOverpay,
+        idempotencyKey: stableActionKey(applyKeyRef, JSON.stringify({ applyInvoiceId, amount, confirmedOverpay })),
+      })
+      clearActionKey(applyKeyRef)
       setNotice(
         `$${money(amount)} credit applied to ${result.invoice?.number || 'the invoice'}.` +
         (result.creditIdMissing ? ' (The credit link attaches once the update finishes deploying; until then, deleting this payment will not auto-restore the credit.)' : '')
@@ -269,7 +283,12 @@ export default function CustomerMoney({ customer, invoices, userId, onReload }) 
         method: refundMethod,
         reference: refundReference,
         note: refundNote,
-      }, userId)
+      }, userId, {
+        idempotencyKey: stableActionKey(refundKeyRef, JSON.stringify({
+          creditId: credit.id, amount, refundDate, refundMethod, refundReference, refundNote,
+        })),
+      })
+      clearActionKey(refundKeyRef)
       setNotice(`$${money(amount)} refunded to the customer.`)
       setRefundFor(null)
       await load()

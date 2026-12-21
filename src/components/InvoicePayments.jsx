@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { store } from '../lib/store.js'
+import { store, stableActionKey, clearActionKey, newIdempotencyKey } from '../lib/store.js'
 import { fmtDate, money, roundCents, todayStr, isCodTicket, invoicePaymentSummary } from '../lib/tickets.js'
 import { totalCreditAvailable } from '../lib/arExtras.js'
 
@@ -45,6 +45,11 @@ export default function InvoicePayments({ invoice, isAdmin, userId, readOnly, on
   // state) closes the same-tick double-submit window too — every money
   // action here runs through beginSubmit/endSubmit.
   const submittingRef = useRef(false)
+  // Batch 3 idempotency: one key per user action, held across retries
+  // of the same payload; cleared on success.
+  const recordKeyRef = useRef(null)
+  const creditKeyRef = useRef(null)
+  const deleteKeyRef = useRef(null)
   const beginSubmit = () => {
     if (submittingRef.current) return false
     submittingRef.current = true
@@ -128,7 +133,11 @@ export default function InvoicePayments({ invoice, isAdmin, userId, readOnly, on
     setError('')
     setBusy(true)
     try {
-      const result = await store.applyCredit(invoiceId, amt, userId, { allowOverpay: confirmedOverpay })
+      const result = await store.applyCredit(invoiceId, amt, userId, {
+        allowOverpay: confirmedOverpay,
+        idempotencyKey: stableActionKey(creditKeyRef, JSON.stringify({ invoiceId, amt, confirmedOverpay })),
+      })
+      clearActionKey(creditKeyRef)
       const rows = result.payments?.length ? result.payments : (result.payment ? [result.payment] : [])
       setPayments((ps) => [...rows, ...ps])
       setCreditAmount('')
@@ -162,6 +171,7 @@ export default function InvoicePayments({ invoice, isAdmin, userId, readOnly, on
         reference: (reference || '').trim() || null,
         note: (note || '').trim() || null,
         allow_overpay: confirmedOverpay,
+        idempotency_key: newIdempotencyKey(),
       }])
       setAmount('')
       setReference('')
@@ -180,7 +190,12 @@ export default function InvoicePayments({ invoice, isAdmin, userId, readOnly, on
         reference,
         note,
         allow_overpay: confirmedOverpay,
-      }, userId)
+      }, userId, {
+        idempotencyKey: stableActionKey(recordKeyRef, JSON.stringify({
+          invoiceId, amountToRecord, payDate, method, reference, note, confirmedOverpay,
+        })),
+      })
+      clearActionKey(recordKeyRef)
       setPayments((ps) => [payment, ...ps])
       setAmount('')
       setReference('')
@@ -213,7 +228,7 @@ export default function InvoicePayments({ invoice, isAdmin, userId, readOnly, on
         reference: p.reference,
         note: p.note,
         allow_overpay: true,
-      }, userId)
+      }, userId, { idempotencyKey: p.idempotency_key || newIdempotencyKey() })
       setPayments((ps) => [payment, ...ps])
       onPendingPaymentsChange?.((pendingPayments || []).filter((x) => x.key !== p.key))
       setSavedMsg(`Payment of $${money(p.amount)} recorded and saved on ${invoice?.number || 'this invoice'}.`)
@@ -264,7 +279,10 @@ export default function InvoicePayments({ invoice, isAdmin, userId, readOnly, on
     setError('')
     setBusy(true)
     try {
-      const result = await store.deletePayment(payment.id, isAdmin)
+      const result = await store.deletePayment(payment.id, isAdmin, {
+        idempotencyKey: stableActionKey(deleteKeyRef, JSON.stringify({ paymentId: payment.id })),
+      })
+      clearActionKey(deleteKeyRef)
       setPayments((ps) => ps.filter((p) => p.id !== payment.id))
       setConfirmDeleteId(null)
       setSavedMsg(

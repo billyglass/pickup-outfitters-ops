@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { store } from '../lib/store.js'
+import { store, stableActionKey, clearActionKey } from '../lib/store.js'
 import { fmtDate, money, roundCents, ticketCustomerName, salespersonNamesOf } from '../lib/tickets.js'
 import { invoiceSaleFigures, profitFor, collectRowsForDate, cashCollectedOn, findInvoiceByNumber, billedOnDate, soldSummary, collectedTotals, dayHistory, calendarCells, closeLine } from '../lib/endOfDay.js'
 import CollapsibleCard from './CollapsibleCard.jsx'
@@ -98,6 +98,10 @@ export default function EndOfDay({ data, today, isAdmin, userId, onReload, onOpe
   const [date, setDate] = useState(today)
   const [addedIds, setAddedIds] = useState([]) // invoices pulled in by number for this date
   const [costOverrides, setCostOverrides] = useState({}) // invoiceId -> cost, until App data reloads
+  // H-6: version each row's cost was last saved at, so re-editing a
+  // cost before the reload lands doesn't false-conflict.
+  const [costVersionOverrides, setCostVersionOverrides] = useState({})
+  const costKeyRef = useRef(null) // batch 3 idempotency
   const [payments, setPayments] = useState([])
   const [payLoading, setPayLoading] = useState(true)
   const [payError, setPayError] = useState('')
@@ -323,9 +327,18 @@ export default function EndOfDay({ data, today, isAdmin, userId, onReload, onOpe
     }
   }
 
-  async function saveCost(invoiceId, cost) {
+  async function saveCost(inv, cost) {
+    const invoiceId = inv.id
     try {
-      await store.setInvoiceCost(invoiceId, cost)
+      const expectedVersion = costVersionOverrides[invoiceId] ?? inv.version ?? null
+      const updated = await store.setInvoiceCost(invoiceId, cost, {
+        expectedVersion,
+        idempotencyKey: stableActionKey(costKeyRef, JSON.stringify({ invoiceId, cost, expectedVersion })),
+      })
+      clearActionKey(costKeyRef)
+      if (updated?.version != null) {
+        setCostVersionOverrides((m) => ({ ...m, [invoiceId]: updated.version }))
+      }
       setCostOverrides((m) => ({ ...m, [invoiceId]: cost }))
       // Refresh the App-level data so the cost is still there if the tab
       // is left and reopened; the override above already shows it now.
@@ -396,7 +409,7 @@ export default function EndOfDay({ data, today, isAdmin, userId, onReload, onOpe
                   <td className="num">${money(r.labor)}</td>
                   <td className="num">${money(r.tax)}</td>
                   <td className="num">${money(r.collected)}</td>
-                  <td className="num"><CostInput value={r.cost} onSave={(cost) => saveCost(r.inv.id, cost)} /></td>
+                  <td className="num"><CostInput value={r.cost} onSave={(cost) => saveCost(r.inv, cost)} /></td>
                   <td className="num">{r.profit == null ? '—' : `$${money(r.profit)}`}</td>
                   <td className="num">{r.pct == null ? '—' : `${(r.pct * 100).toFixed(1)}%`}</td>
                   <td>{salespersonNamesOf(r.inv, data.profiles)}</td>

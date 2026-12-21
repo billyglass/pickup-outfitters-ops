@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { store, VersionConflict } from '../lib/store.js'
+import { store, VersionConflict, stableActionKey, clearActionKey, newIdempotencyKey } from '../lib/store.js'
 import InvoicePayments from './InvoicePayments.jsx'
 import { normalizeVin } from '../lib/csv.js'
 import { titleCaseName } from '../lib/names.js'
@@ -93,6 +93,8 @@ export default function TicketForm({
   // the form's onSubmit fires; Enter submits via the first (primary)
   // button, whose onClick sets it too. Read + cleared at the top of save().
   const submitStatusRef = useRef(null)
+  // Batch 3: one idempotency key per save payload, held across retries.
+  const saveKeyRef = useRef(null)
   const [error, setError] = useState('')
   const [conflict, setConflict] = useState('')
   // Customer picker: type to search — matches drop below, click to pick.
@@ -347,19 +349,33 @@ export default function TicketForm({
       // fields — these fields are the ticket, so editing them here is what
       // changes the snapshot (and, on save, upserts the Vehicles directory).
       const snapVehicle = vehicleSnapshotFromFields(veh, ticket.vehicle_id || vinMatch?.id || null)
+      const saveTicketArg = { ...ticket, status: targetStatus, customer_id: walkIn ? null : ticket.customer_id, tax_rate: taxRate, customer_snapshot: snapCustomer, vehicle_snapshot: snapVehicle }
       const saved = await store.saveTicket(
         kind,
-        { ...ticket, status: targetStatus, customer_id: walkIn ? null : ticket.customer_id, tax_rate: taxRate, customer_snapshot: snapCustomer, vehicle_snapshot: snapVehicle },
+        saveTicketArg,
         saveLines,
-        user?.id
+        user?.id,
+        {
+          // Staged payments on a NEW invoice land in the same
+          // transaction as the save (batch 3); on an existing invoice
+          // they keep the record-after-save path below.
+          stagedPayments: !isQuote && !initial ? pendingPayments : [],
+          idempotencyKey: stableActionKey(saveKeyRef, JSON.stringify({
+            kind, ticket: saveTicketArg, lines: saveLines,
+            staged: !isQuote && !initial ? pendingPayments : [],
+          })),
+        }
       )
+      clearActionKey(saveKeyRef)
       // Payments staged while writing this invoice (Nov 25): they had
       // nowhere to live until the invoice existed. Now that it does, write
       // them. If one fails, keep the form open with the failed payments
       // still staged (they show under Payments with a Retry) instead of
       // closing and losing them — the invoice itself is saved either way.
       // Hitting Save again retries them too.
-      if (!isQuote && pendingPayments.length) {
+      if (!isQuote && pendingPayments.length && saved._stagedPaymentsWritten) {
+        setPendingPaymentsRaw([])
+      } else if (!isQuote && pendingPayments.length) {
         const failed = []
         let firstErr = null
         let lastUpdated = null
@@ -372,7 +388,7 @@ export default function TicketForm({
             const { invoice: updated } = await store.recordPayment(saved.id, {
               amount: p.amount, payment_date: p.payment_date, method: p.method, reference: p.reference, note: p.note,
               allow_overpay: true,
-            }, user?.id)
+            }, user?.id, { idempotencyKey: p.idempotency_key || newIdempotencyKey() })
             if (updated) lastUpdated = updated
           } catch (payErr) {
             if (!firstErr) firstErr = payErr

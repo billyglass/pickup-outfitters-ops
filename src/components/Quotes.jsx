@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { store } from '../lib/store.js'
+import { store, stableActionKey, clearActionKey } from '../lib/store.js'
 import { ageDays, duplicateTicket, ticketCustomerName, isWalkInTicket, customerTypeOf, fmtDate, canEditTicket, salespersonNamesOf, money, canCompleteAndBill } from '../lib/tickets.js'
 import TicketForm from './TicketForm.jsx'
 import TicketPrint from './TicketPrint.jsx'
@@ -19,6 +19,7 @@ export default function Quotes({ data, user, profile, isAdmin, settings, onReloa
   // dashboard, or the Vehicles tab). View-first: the print version opens
   // unless the caller asked for Edit.
   const openedRef = useRef(false)
+  const actionKeyRef = useRef(null) // batch 3 idempotency
   useEffect(() => {
     if (!openQuoteId || openedRef.current) return
     const q = data.quotes.find((x) => x.id === openQuoteId)
@@ -87,7 +88,10 @@ export default function Quotes({ data, user, profile, isAdmin, settings, onReloa
   async function setStatus(q, status) {
     setBusy(q.id)
     try {
-      await store.setTicketStatus('quote', q, status, user?.id)
+      await store.setTicketStatus('quote', q, status, user?.id, undefined, {
+        idempotencyKey: stableActionKey(actionKeyRef, JSON.stringify({ a: 'quote-status', id: q.id, status, v: q.version })),
+      })
+      clearActionKey(actionKeyRef)
       await onReload()
     } catch (err) { onError(err.message || 'Status change failed.') } finally { setBusy('') }
   }
@@ -115,7 +119,10 @@ export default function Quotes({ data, user, profile, isAdmin, settings, onReloa
     setConvertMsg('')
     setConvertedInvoice(null)
     try {
-      const invoice = await store.convertQuoteToInvoice(q, linesOf(q.id), user?.id, data)
+      const invoice = await store.convertQuoteToInvoice(q, linesOf(q.id), user?.id, data, {
+        idempotencyKey: stableActionKey(actionKeyRef, JSON.stringify({ a: 'convert', id: q.id })),
+      })
+      clearActionKey(actionKeyRef)
       setConvertedInvoice({ id: invoice.id, number: invoice.number })
       setConvertMsg(`Converted to invoice ${invoice.number}. The quote is won and leaves this list.`)
       // Converting from the open form: close it so the list shows, with the
@@ -146,14 +153,20 @@ export default function Quotes({ data, user, profile, isAdmin, settings, onReloa
     setConvertMsg('')
     setConvertedInvoice(null)
     try {
-      const invoice = await store.convertQuoteToInvoice(q, linesOf(q.id), user?.id, data)
+      // One transaction (batch 3): convert + bill together. The
+      // convertedOnly branch only fires on the pre-migration legacy
+      // path, where the invoice exists as a Draft — say so plainly and
+      // do NOT claim the job was billed.
       let issued
       try {
-        issued = await store.setTicketStatus('invoice', invoice, 'Billed', user?.id)
+        issued = await store.convertQuoteToInvoice(q, linesOf(q.id), user?.id, data, {
+          bill: true,
+          idempotencyKey: stableActionKey(actionKeyRef, JSON.stringify({ a: 'convert-bill', id: q.id })),
+        })
+        clearActionKey(actionKeyRef)
       } catch (issueErr) {
-        // The invoice exists as a Draft — say so plainly and do NOT claim
-        // the job was billed. The message + Open invoice button point at
-        // the Draft so it can be issued from the Invoices list.
+        if (!issueErr.convertedOnly) throw issueErr
+        const invoice = issueErr.invoice
         setConvertedInvoice({ id: invoice.id, number: invoice.number })
         setConvertMsg(`Converted to invoice ${invoice.number}, but issuing it failed: ${issueErr.message || 'Issue failed.'} The invoice is a Draft — issue it from the Invoices list.`)
         if (opts.fromForm) setEditing(undefined)

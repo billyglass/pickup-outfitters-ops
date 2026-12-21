@@ -1,7 +1,7 @@
-import { Fragment, useEffect, useMemo, useState } from 'react'
+import { Fragment, useEffect, useMemo, useRef, useState } from 'react'
 import { supabase, supabaseConfigured } from './lib/supabase.js'
 import { getSession, getProfile, signOut, enrollMfa, verifyMfaEnroll, listMfaFactors, updatePassword, isInviteOrRecoveryCallback, clearAuthHash } from './lib/auth.js'
-import { store, globalSearch } from './lib/store.js'
+import { store, globalSearch, stableActionKey, clearActionKey } from './lib/store.js'
 import { customerTypeOf, ticketCustomerName, fmtDate, invoiceFromProduct, salespersonNamesOf, hasNewChatMessages, money, displayInvoiceStatus, canCompleteAndBill, invoiceBillingDates } from './lib/tickets.js'
 import { normalizeVin } from './lib/csv.js'
 import { formatPhone } from './lib/phones.js'
@@ -332,10 +332,14 @@ export default function App() {
   // invoice's print view opens — closing it returns to the Search tab
   // via the returnTab mechanism, same as View.
   const [searchBillBusy, setSearchBillBusy] = useState('')
+  const searchActionKeyRef = useRef(null) // batch 3 idempotency
   async function searchIssue(ticket) {
     setSearchBillBusy(ticket.id)
     try {
-      const updated = await store.setTicketStatus('invoice', ticket, 'Billed', user?.id)
+      const updated = await store.setTicketStatus('invoice', ticket, 'Billed', user?.id, undefined, {
+        idempotencyKey: stableActionKey(searchActionKeyRef, JSON.stringify({ a: 'issue', id: ticket.id, v: ticket.version })),
+      })
+      clearActionKey(searchActionKeyRef)
       const fresh = await loadData()
       if (fresh) setSearchResults(await globalSearch(searchQuery, fresh, searchFilters))
       if (updated) openTicket('invoice', updated.id, 'view')
@@ -352,7 +356,10 @@ export default function App() {
     if (!window.confirm(`Bill invoice ${ticket.number} now? ${alreadyBilled}. ${statusNote}`)) return
     setSearchBillBusy(`bill-${ticket.id}`)
     try {
-      const updated = await store.billInvoice(ticket, user?.id)
+      const updated = await store.billInvoice(ticket, user?.id, {
+        idempotencyKey: stableActionKey(searchActionKeyRef, JSON.stringify({ a: 'bill', id: ticket.id, v: ticket.version })),
+      })
+      clearActionKey(searchActionKeyRef)
       const fresh = await loadData()
       if (fresh) setSearchResults(await globalSearch(searchQuery, fresh, searchFilters))
       if (updated) openTicket('invoice', updated.id, 'view')

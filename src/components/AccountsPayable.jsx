@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { store } from '../lib/store.js'
+import { store, stableActionKey, clearActionKey } from '../lib/store.js'
 import { fmtDate, money, roundCents } from '../lib/tickets.js'
 import {
   AP_BUCKETS, apBucketLabel, apAgingBucket, apAgingSummary, apDaysPastDue,
@@ -46,6 +46,8 @@ function BillPayments({ bill, payments, profiles, today, userId, onRecorded, onD
     return true
   }
   const endSubmit = () => { submittingRef.current = false }
+  const recordKeyRef = useRef(null) // batch 3 idempotency
+  const deleteKeyRef = useRef(null)
   const [confirmOverpay, setConfirmOverpay] = useState(null)
   const [confirmDeleteId, setConfirmDeleteId] = useState(null)
   const [savedMsg, setSavedMsg] = useState('')
@@ -66,7 +68,12 @@ function BillPayments({ bill, payments, profiles, today, userId, onRecorded, onD
         method,
         reference,
         note,
-      }, userId)
+      }, userId, {
+        idempotencyKey: stableActionKey(recordKeyRef, JSON.stringify({
+          billId: bill.id, amountToRecord, payDate, method, reference, note,
+        })),
+      })
+      clearActionKey(recordKeyRef)
       setAmount('')
       setReference('')
       setNote('')
@@ -105,7 +112,10 @@ function BillPayments({ bill, payments, profiles, today, userId, onRecorded, onD
     setError('')
     setBusy(true)
     try {
-      const { bill: updated } = await store.deleteBillPayment(payment.id, bill.id)
+      const { bill: updated } = await store.deleteBillPayment(payment.id, bill.id, {
+        idempotencyKey: stableActionKey(deleteKeyRef, JSON.stringify({ paymentId: payment.id })),
+      })
+      clearActionKey(deleteKeyRef)
       setConfirmDeleteId(null)
       setSavedMsg('Payment deleted — balance updated and saved.')
       onDeleted(payment.id, updated)
@@ -250,6 +260,8 @@ function VendorForm({ vendor, billCount, onBack, onSaved, onDeleted }) {
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
   const [confirmDelete, setConfirmDelete] = useState(false)
+  const saveKeyRef = useRef(null) // batch 3 idempotency
+  const deleteBillKeyRef = useRef(null)
   const patch = (p) => setDraft((d) => ({ ...d, ...p }))
   const termsOptions = TERMS_OPTIONS.includes(draft.payment_terms)
     ? TERMS_OPTIONS
@@ -398,6 +410,8 @@ function BillForm({ draft, onDraftChange, vendors, bills, payments, profiles, to
   const [dupWarning, setDupWarning] = useState(null)
   const [confirmVoid, setConfirmVoid] = useState(false)
   const [confirmDelete, setConfirmDelete] = useState(false)
+  const saveKeyRef = useRef(null) // batch 3 idempotency
+  const deleteBillKeyRef = useRef(null)
   const [savedMsg, setSavedMsg] = useState('')
   const patch = (p) => onDraftChange({ ...draft, ...p })
   const readOnly = draft.status === 'Void'
@@ -451,7 +465,14 @@ function BillForm({ draft, onDraftChange, vendors, bills, payments, profiles, to
         amount,
         category: finalCategory,
         memo: draft.memo,
-      }, userId)
+      }, userId, {
+        idempotencyKey: stableActionKey(saveKeyRef, JSON.stringify({
+          id: draft.id, version: draft.version, vendor_id: draft.vendor_id,
+          bill_number: draft.bill_number, bill_date: draft.bill_date,
+          due_date: draft.due_date || null, amount, category: finalCategory, memo: draft.memo,
+        })),
+      })
+      clearActionKey(saveKeyRef)
       setDupWarning(null)
       setSavedMsg(draft.id
         ? 'Bill saved.'
@@ -483,7 +504,10 @@ function BillForm({ draft, onDraftChange, vendors, bills, payments, profiles, to
     setError('')
     setBusy(true)
     try {
-      await store.deleteBill(draft.id)
+      await store.deleteBill(draft.id, {
+        idempotencyKey: stableActionKey(deleteBillKeyRef, JSON.stringify({ id: draft.id })),
+      })
+      clearActionKey(deleteBillKeyRef)
       onDeleted(draft.id)
     } catch (err) {
       setError(err.message || 'Delete failed.')

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { store } from '../lib/store.js'
+import { store, stableActionKey, clearActionKey } from '../lib/store.js'
 import { isOverdue, duplicateTicket, ticketCustomerName, isWalkInTicket, customerTypeOf, fmtDate, isCodTicket, canEditTicket, salespersonNamesOf, money, vehicleFieldsFromSnapshot, displayInvoiceStatus, canCompleteAndBill, invoiceBillingDates, todayStr } from '../lib/tickets.js'
 import { downloadCsv } from '../lib/csv.js'
 import TicketForm from './TicketForm.jsx'
@@ -16,6 +16,7 @@ export default function Invoices({ data, user, profile, isAdmin, settings, onRel
   // dashboard, or the Vehicles tab). View-first: the print version opens
   // unless the caller asked for Edit.
   const openedRef = useRef(false)
+  const actionKeyRef = useRef(null) // batch 3 idempotency
   useEffect(() => {
     if (!openInvoiceId || openedRef.current) return
     const inv = data.invoices.find((i) => i.id === openInvoiceId)
@@ -131,7 +132,10 @@ export default function Invoices({ data, user, profile, isAdmin, settings, onRel
   async function issue(inv, opts = {}) {
     setBusy(inv.id)
     try {
-      const updated = await store.setTicketStatus('invoice', inv, 'Billed', user?.id)
+      const updated = await store.setTicketStatus('invoice', inv, 'Billed', user?.id, undefined, {
+        idempotencyKey: stableActionKey(actionKeyRef, JSON.stringify({ a: 'issue', id: inv.id, v: inv.version })),
+      })
+      clearActionKey(actionKeyRef)
       await onReload()
       if (opts.openPrint && updated) setPrinting(updated)
     }
@@ -158,7 +162,10 @@ export default function Invoices({ data, user, profile, isAdmin, settings, onRel
     if (!window.confirm(`Bill invoice ${inv.number} now? ${alreadyBilled}. ${statusNote}${opts.fromForm ? ' Save your changes first — unsaved edits on this form won\'t be included.' : ''}`)) return
     setBusy(`bill-${inv.id}`)
     try {
-      const updated = await store.billInvoice(inv, user?.id)
+      const updated = await store.billInvoice(inv, user?.id, {
+        idempotencyKey: stableActionKey(actionKeyRef, JSON.stringify({ a: 'bill', id: inv.id, v: inv.version })),
+      })
+      clearActionKey(actionKeyRef)
       await onReload()
       if (updated) setPrinting(updated)
     }
@@ -171,7 +178,10 @@ export default function Invoices({ data, user, profile, isAdmin, settings, onRel
     try {
       // Void keeps the record, its number, and its history — it is never
       // renumbered and its number is never recycled.
-      await store.setTicketStatus('invoice', voiding, 'Void', user?.id, { void_reason: voidReason.trim() })
+      await store.setTicketStatus('invoice', voiding, 'Void', user?.id, { void_reason: voidReason.trim() }, {
+        idempotencyKey: stableActionKey(actionKeyRef, JSON.stringify({ a: 'void', id: voiding.id, v: voiding.version, reason: voidReason.trim() })),
+      })
+      clearActionKey(actionKeyRef)
       setVoiding(null); setVoidReason('')
       await onReload()
     } catch (err) { onError(err.message || 'Void failed.') } finally { setBusy('') }
