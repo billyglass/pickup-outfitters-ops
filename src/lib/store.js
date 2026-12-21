@@ -556,6 +556,16 @@ async function sbSaveTicket(kind, ticket, lines, userId) {
     header.issue_date = dates.issue_date
     header.due_date = dates.due_date
   }
+  // Lines sync BEFORE the header update (bug hunt batch 1, migration
+  // 029): the DB line guard blocks non-Admin line writes on Paid/Void
+  // parents, and this very save can flip the header to Paid (total
+  // lowered to what was already paid, Draft issued paid-in-full).
+  // Syncing first means the lines land while the parent is still in
+  // its old, editable status. Trade-off: if the header update then
+  // fails (version conflict), lines have moved without the header —
+  // the save is still not atomic (C-8), just ordered so the guard
+  // never strands a legitimate edit.
+  await sbSyncLines(kind, ticket.id, lines)
   const { data, error } = await supabase
     .from(table)
     .update(await upsertAndLink(header))
@@ -565,7 +575,6 @@ async function sbSaveTicket(kind, ticket, lines, userId) {
     .single()
   if (error) throw error
   if (!data) throw new VersionConflict('Save conflict — this record changed since you opened it. Reload and try again.')
-  await sbSyncLines(kind, data.id, lines)
   const { data: saved } = await supabase.from(table).select().eq('id', data.id).single()
   return saved || data
 }
@@ -2114,8 +2123,8 @@ async function sbListCustomerCredits(customerId) {
   }
 }
 
-// Admin-only in the app (the button only renders for Admin); RLS lets
-// any active user insert, same as invoice payments.
+// Admin-only in the app AND the database (migration 029: credit insert
+// is Admin-only RLS, so a Sales login cannot mint credit via the API).
 async function sbAddCreditMemo(customerId, fields, userId) {
   const amount = roundCents(Number(fields?.amount) || 0)
   if (!(amount > 0)) throw new Error('Enter a credit amount greater than $0.')
@@ -2158,6 +2167,26 @@ async function sbApplyCredit(invoiceId, amount, userId) {
     const credits = await sbListCustomerCredits(inv.customer_id)
     const split = creditApplySplit(credits, wanted)
     if (!split.ok) throw new Error(split.error)
+    // Spend the credit BEFORE inserting the payment (bug hunt batch 1,
+    // migration 029): the DB payment guard only accepts a
+    // method='Credit' payment when the customer's spent credit covers
+    // it, so credit cannot be forged at the counter. Trade-off: if the
+    // payment insert then fails, amount_used has moved without a
+    // payment — the flow is still not atomic (C-7), just ordered so
+    // the guard can verify the spend.
+    const byId = new Map(credits.map((c) => [c.id, c]))
+    const updatedCredits = []
+    for (const s of split.splits) {
+      const credit = byId.get(s.credit_id)
+      const { data, error } = await supabase
+        .from('customer_credits')
+        .update({ amount_used: roundCents((Number(credit.amount_used) || 0) + s.amount) })
+        .eq('id', s.credit_id)
+        .select()
+        .single()
+      if (error) throw error
+      updatedCredits.push(data)
+    }
     const { data: payment, error: payErr } = await supabase
       .from('invoice_payments')
       .insert({
@@ -2172,19 +2201,6 @@ async function sbApplyCredit(invoiceId, amount, userId) {
       .select()
       .single()
     if (payErr) throw payErr
-    const byId = new Map(credits.map((c) => [c.id, c]))
-    const updatedCredits = []
-    for (const s of split.splits) {
-      const credit = byId.get(s.credit_id)
-      const { data, error } = await supabase
-        .from('customer_credits')
-        .update({ amount_used: roundCents((Number(credit.amount_used) || 0) + s.amount) })
-        .eq('id', s.credit_id)
-        .select()
-        .single()
-      if (error) throw error
-      updatedCredits.push(data)
-    }
     const invoice = await sbRecomputeInvoiceBalance(invoiceId)
     return { payment, invoice, credits: updatedCredits }
   } catch (err) {
