@@ -1,0 +1,172 @@
+import { useEffect, useMemo, useState } from 'react'
+import { store } from '../lib/store.js'
+import { fmtDate, money, roundCents } from '../lib/tickets.js'
+import { agingBucket, agingBucketLabel } from '../lib/arAging.js'
+import { openInvoicesForCustomer, invoiceBalance, statementTotals, recentPayments, totalCreditAvailable } from '../lib/arExtras.js'
+import { formatPhone } from '../lib/phones.js'
+
+// Customer statement (Phase 3 completion, Dec 21) — Admin-only print
+// view from the customer profile: open invoices with aging, payments
+// received in the last 90 days, credit on account, total balance due,
+// and the aging summary. Reuses TicketPrint's print-sheet structure
+// and classes so it prints as a clean B&W page on the shop printer;
+// dark mode is screen-only and never reaches paper. Payments and
+// credits load on demand when the statement opens.
+export default function CustomerStatement({ customer, contacts, addresses, invoices, today, onClose }) {
+  const [payments, setPayments] = useState([])
+  const [creditAvailableTotal, setCreditAvailableTotal] = useState(0)
+  const [loading, setLoading] = useState(true)
+  const [error, setError] = useState('')
+
+  const openInvoices = useMemo(
+    () => openInvoicesForCustomer(invoices, customer.id),
+    [invoices, customer.id]
+  )
+  const totals = useMemo(() => statementTotals(openInvoices, today), [openInvoices, today])
+  const recent = useMemo(() => recentPayments(payments, today, 90), [payments, today])
+  const invoiceById = useMemo(() => new Map((invoices || []).map((i) => [i.id, i])), [invoices])
+
+  useEffect(() => {
+    let cancelled = false
+    async function load() {
+      setLoading(true)
+      try {
+        const ids = new Set((invoices || []).map((i) => i.id))
+        const [all, credits] = await Promise.all([
+          store.listAllPayments(),
+          // Pre-migration (028) credits simply don't exist yet — the
+          // statement still prints, just without a credit line.
+          store.listCustomerCredits(customer.id).catch(() => []),
+        ])
+        if (cancelled) return
+        setPayments((all || []).filter((p) => ids.has(p.invoice_id)))
+        setCreditAvailableTotal(totalCreditAvailable(credits))
+      } catch (err) {
+        if (!cancelled) setError(err.message || 'Could not load statement activity.')
+      } finally {
+        if (!cancelled) setLoading(false)
+      }
+    }
+    load()
+    return () => { cancelled = true }
+  }, [customer.id]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  const primary = (contacts || []).find((c) => c.customer_id === customer.id && c.is_primary) ||
+    (contacts || []).find((c) => c.customer_id === customer.id)
+  const billing = (addresses || []).find((a) => a.customer_id === customer.id && (a.address_type === 'billing' || a.address_type === 'both')) ||
+    (addresses || []).find((a) => a.customer_id === customer.id)
+  const addressLines = billing
+    ? [billing.line1, billing.line2, [billing.city, billing.state, billing.zip].filter(Boolean).join(' ')].filter(Boolean)
+    : []
+  const netDue = roundCents(totals.totalBalance - creditAvailableTotal)
+
+  return (
+    <div className="print-sheet">
+      <div className="print-actions">
+        <button className="btn" type="button" onClick={() => window.print()}>Print</button>
+        <button className="btn secondary" type="button" onClick={onClose}>Close</button>
+      </div>
+      {error && <div className="error">{error}</div>}
+      <div className="print-doc statement-doc">
+        <div className="print-header">
+          <div>
+            <div className="print-logo">PICKUP OUTFITTERS</div>
+            <div>2848 N. Lindbergh Blvd</div>
+            <div>St. Ann, MO 63074</div>
+            <div>Phone: 314-428-3730</div>
+          </div>
+          <div className="print-title">
+            <h1>STATEMENT</h1>
+            <div><strong>Statement date:</strong> {fmtDate(today)}</div>
+          </div>
+        </div>
+
+        <div className="print-cols">
+          <div>
+            <strong>Statement For:</strong>
+            <div>Company: {customer.company}</div>
+            {primary?.name && <div>Name: {primary.name}</div>}
+            {addressLines.map((line, i) => <div key={i}>{i === 0 ? 'Address: ' : ''}{line}</div>)}
+            {primary?.phone && <div>Phone: {formatPhone(primary.phone)}</div>}
+            {primary?.email && <div>Email: {primary.email}</div>}
+          </div>
+          <div>
+            <div>Terms: {customer.payment_terms || '—'}</div>
+            <div>Open invoices: {openInvoices.length}</div>
+          </div>
+        </div>
+
+        <h3>Open invoices</h3>
+        <table className="print-lines statement-lines">
+          <thead><tr><th>Invoice</th><th>Date</th><th>Due</th><th>Amount</th><th>Balance</th><th>Aging</th></tr></thead>
+          <tbody>
+            {openInvoices.map((inv) => (
+              <tr key={inv.id}>
+                <td>{inv.number}</td>
+                <td>{fmtDate(inv.issue_date || (inv.created_at || '').slice(0, 10))}</td>
+                <td>{fmtDate(inv.due_date)}</td>
+                <td>${money(inv.total)}</td>
+                <td>${money(invoiceBalance(inv))}</td>
+                <td>{agingBucketLabel(agingBucket(inv, today))}</td>
+              </tr>
+            ))}
+            {openInvoices.length === 0 && <tr><td colSpan="6">No open invoices — nothing is owed.</td></tr>}
+          </tbody>
+        </table>
+
+        <h3>Payments received — last 90 days</h3>
+        {loading ? (
+          <p>Loading payments…</p>
+        ) : (
+          <table className="print-lines statement-lines">
+            <thead><tr><th>Date</th><th>Invoice</th><th>Method</th><th>Reference</th><th>Amount</th></tr></thead>
+            <tbody>
+              {recent.map((p) => (
+                <tr key={p.id}>
+                  <td>{fmtDate(p.payment_date)}</td>
+                  <td>{invoiceById.get(p.invoice_id)?.number || '—'}</td>
+                  <td>{p.method || '—'}</td>
+                  <td>{p.reference || '—'}</td>
+                  <td>${money(p.amount)}</td>
+                </tr>
+              ))}
+              {recent.length === 0 && <tr><td colSpan="5">No payments received in the last 90 days.</td></tr>}
+            </tbody>
+          </table>
+        )}
+
+        <div className="print-cols">
+          <div>
+            <strong>Aging summary</strong>
+            <table className="print-totals" style={{ marginLeft: 0 }}>
+              <tbody>
+                {totals.buckets['not-billed'] > 0 && (
+                  <tr><td>Not yet billed</td><td>${money(totals.buckets['not-billed'])}</td></tr>
+                )}
+                <tr><td>Current</td><td>${money(totals.buckets.current)}</td></tr>
+                <tr><td>1–30 days</td><td>${money(totals.buckets['1-30'])}</td></tr>
+                <tr><td>31–60 days</td><td>${money(totals.buckets['31-60'])}</td></tr>
+                <tr><td>61–90 days</td><td>${money(totals.buckets['61-90'])}</td></tr>
+                <tr><td>90+ days</td><td>${money(totals.buckets['90+'])}</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <table className="print-totals">
+            <tbody>
+              <tr className="print-total-row"><td><strong>Total balance due</strong></td><td><strong>${money(totals.totalBalance)}</strong></td></tr>
+              {creditAvailableTotal > 0 && (
+                <>
+                  <tr><td>Credit on account</td><td>−${money(creditAvailableTotal)}</td></tr>
+                  <tr><td>Balance due after credit</td><td>${money(netDue)}</td></tr>
+                </>
+              )}
+            </tbody>
+          </table>
+        </div>
+
+        <p className="print-thanks">Thank You For Your Business</p>
+        <p className="print-small">Questions about this statement? Call us at 314-428-3730.</p>
+      </div>
+    </div>
+  )
+}

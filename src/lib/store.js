@@ -5,6 +5,7 @@ import { titleCaseName } from './names.js'
 import { formatPhone, phoneMatches } from './phones.js'
 import { unclosedAddedDays } from './endOfDay.js'
 import { deriveBillBalance } from './ap.js'
+import { creditAvailable, creditApplySplit } from './arExtras.js'
 
 // Data layer. Two backends behind one API (same pattern as the tracker):
 //   - Supabase (when env vars are set): shared Postgres, RLS enforced.
@@ -21,6 +22,8 @@ const LS_EOD_CLOSES = 'po_ops_eod_closes_v1'
 const LS_VENDORS = 'po_ops_vendors_v1'
 const LS_VENDOR_BILLS = 'po_ops_vendor_bills_v1'
 const LS_BILL_PAYMENTS = 'po_ops_bill_payments_v1'
+const LS_CUSTOMER_CREDITS = 'po_ops_customer_credits_v1'
+const LS_CREDIT_REFUNDS = 'po_ops_credit_refunds_v1'
 const LS_VEHICLES = 'po_ops_vehicles_v1'
 
 export class VersionConflict extends Error {
@@ -693,6 +696,7 @@ function localSetInvoiceCost(invoiceId, cost) {
 // still works in-memory for the moment instead of crashing the page.
 const EOD_NOT_READY = "End-of-day saving isn't ready yet — the update is still deploying."
 const AP_NOT_READY = "Payables isn't ready yet — the update is still deploying."
+const AR_NOT_READY = "Customer credits aren't ready yet — the update is still deploying."
 function isNotReadyError(err) {
   if (!err) return false
   // PGRST204 unknown column, 42P01 undefined table, 42703 undefined
@@ -2020,6 +2024,433 @@ function localDeletePayment(paymentId, isAdmin) {
   return { invoice }
 }
 
+// --- AR extras: allocations + customer credits (Phase 3, Dec 21) ----------
+// Receive payment (allocations): one check split across a customer's
+// open invoices — one invoice_payments row per invoice, all sharing a
+// payment_group_id — and whatever is left over stays on account as a
+// customer credit (source 'unapplied'). Credits can later be applied
+// to an invoice (a payment row with method 'Credit') or refunded back
+// out (a credit_refunds row). Loaded on demand (profile open,
+// InvoicePayments mount, Payments tab) — never in sbLoad.
+//
+// SEQUENCING (migration 028): only the Receive-payment flow writes
+// payment_group_id. The counter paths above (sbRecordPayment /
+// localRecordPayment, staged payments) never send it — not even null —
+// so until 028 runs live, counter payments keep working untouched and
+// only the new flows show the not-ready message.
+async function sbReceiveCustomerPayment(customerId, fields, allocations, userId) {
+  const total = roundCents(Number(fields?.amount) || 0)
+  if (!(total > 0)) throw new Error('Enter a payment amount greater than $0.')
+  const rows = (allocations || []).filter((a) => roundCents(Number(a?.amount) || 0) > 0)
+  const allocatedTotal = roundCents(rows.reduce((s, a) => s + roundCents(Number(a.amount) || 0), 0))
+  if (allocatedTotal > total) {
+    throw new Error('Allocations add up to more than the payment — reduce an allocation or raise the payment amount.')
+  }
+  const remainder = roundCents(total - allocatedTotal)
+  const paymentDate = fields.payment_date || todayStr()
+  const method = fields.method || 'Cash'
+  const reference = (fields.reference || '').trim() || null
+  const note = (fields.note || '').trim() || null
+  const groupId = uid()
+  let payments = []
+  try {
+    if (rows.length) {
+      const { data, error } = await supabase
+        .from('invoice_payments')
+        .insert(rows.map((a) => ({
+          invoice_id: a.invoice_id,
+          amount: roundCents(Number(a.amount) || 0),
+          payment_date: paymentDate,
+          method,
+          reference,
+          note,
+          payment_group_id: groupId,
+          created_by: userId || null,
+        })))
+        .select()
+      if (error) throw error
+      payments = data || []
+    }
+    let credit = null
+    if (remainder > 0) {
+      const { data, error } = await supabase
+        .from('customer_credits')
+        .insert({
+          customer_id: customerId,
+          amount: remainder,
+          source: 'unapplied',
+          reference,
+          note,
+          created_by: userId || null,
+        })
+        .select()
+        .single()
+      if (error) throw error
+      credit = data
+    }
+    // Balances/statuses derive from payments — recompute each invoice
+    // the check touched, same as a counter payment does.
+    const invoices = []
+    for (const a of rows) invoices.push(await sbRecomputeInvoiceBalance(a.invoice_id))
+    return { payments, credit, invoices, remainder }
+  } catch (err) {
+    if (isNotReadyError(err)) throw notReadyError(AR_NOT_READY)
+    throw err
+  }
+}
+
+async function sbListCustomerCredits(customerId) {
+  try {
+    const { data, error } = await supabase
+      .from('customer_credits')
+      .select('*')
+      .eq('customer_id', customerId)
+      .order('created_at', { ascending: true })
+    if (error) throw error
+    return data || []
+  } catch (err) {
+    if (isNotReadyError(err)) throw notReadyError(AR_NOT_READY)
+    throw err
+  }
+}
+
+// Admin-only in the app (the button only renders for Admin); RLS lets
+// any active user insert, same as invoice payments.
+async function sbAddCreditMemo(customerId, fields, userId) {
+  const amount = roundCents(Number(fields?.amount) || 0)
+  if (!(amount > 0)) throw new Error('Enter a credit amount greater than $0.')
+  try {
+    const { data, error } = await supabase
+      .from('customer_credits')
+      .insert({
+        customer_id: customerId,
+        amount,
+        source: 'credit_memo',
+        reference: (fields.reference || '').trim() || null,
+        note: (fields.note || '').trim() || null,
+        created_by: userId || null,
+      })
+      .select()
+      .single()
+    if (error) throw error
+    return data
+  } catch (err) {
+    if (isNotReadyError(err)) throw notReadyError(AR_NOT_READY)
+    throw err
+  }
+}
+
+// Apply customer credit to one invoice: oldest credit first (spanning
+// several credits when needed), one payment row with method 'Credit',
+// then the invoice recomputes like any other payment. Any active user
+// (matches recording a payment at the counter).
+async function sbApplyCredit(invoiceId, amount, userId) {
+  const wanted = roundCents(Number(amount) || 0)
+  if (!(wanted > 0)) throw new Error('Enter a credit amount greater than $0.')
+  try {
+    const { data: inv, error: invErr } = await supabase
+      .from('invoices')
+      .select('id, customer_id')
+      .eq('id', invoiceId)
+      .single()
+    if (invErr || !inv) throw new Error('Invoice not found.')
+    if (!inv.customer_id) throw new Error('This invoice has no customer record, so there is no credit to apply.')
+    const credits = await sbListCustomerCredits(inv.customer_id)
+    const split = creditApplySplit(credits, wanted)
+    if (!split.ok) throw new Error(split.error)
+    const { data: payment, error: payErr } = await supabase
+      .from('invoice_payments')
+      .insert({
+        invoice_id: invoiceId,
+        amount: wanted,
+        payment_date: todayStr(),
+        method: 'Credit',
+        reference: 'Credit applied',
+        note: null,
+        created_by: userId || null,
+      })
+      .select()
+      .single()
+    if (payErr) throw payErr
+    const byId = new Map(credits.map((c) => [c.id, c]))
+    const updatedCredits = []
+    for (const s of split.splits) {
+      const credit = byId.get(s.credit_id)
+      const { data, error } = await supabase
+        .from('customer_credits')
+        .update({ amount_used: roundCents((Number(credit.amount_used) || 0) + s.amount) })
+        .eq('id', s.credit_id)
+        .select()
+        .single()
+      if (error) throw error
+      updatedCredits.push(data)
+    }
+    const invoice = await sbRecomputeInvoiceBalance(invoiceId)
+    return { payment, invoice, credits: updatedCredits }
+  } catch (err) {
+    if (isNotReadyError(err)) throw notReadyError(AR_NOT_READY)
+    throw err
+  }
+}
+
+// Refund credit back out (Admin-only in the app): one credit_refunds
+// event row plus the credit's refunded_amount. Never above what is
+// available — refunding more would hand out money the shop does not
+// owe.
+async function sbRefundCredit(creditId, fields, userId) {
+  const amount = roundCents(Number(fields?.amount) || 0)
+  if (!(amount > 0)) throw new Error('Enter a refund amount greater than $0.')
+  try {
+    const { data: credit, error: credErr } = await supabase
+      .from('customer_credits')
+      .select('*')
+      .eq('id', creditId)
+      .single()
+    if (credErr || !credit) throw new Error('Credit not found.')
+    if (amount > creditAvailable(credit)) {
+      throw new Error('That refund is more than the credit still available.')
+    }
+    const { data: refund, error: refErr } = await supabase
+      .from('credit_refunds')
+      .insert({
+        credit_id: creditId,
+        amount,
+        refund_date: fields.refund_date || todayStr(),
+        method: fields.method || 'Cash',
+        reference: (fields.reference || '').trim() || null,
+        note: (fields.note || '').trim() || null,
+        recorded_by: userId || null,
+      })
+      .select()
+      .single()
+    if (refErr) throw refErr
+    const { data: updated, error: updErr } = await supabase
+      .from('customer_credits')
+      .update({ refunded_amount: roundCents((Number(credit.refunded_amount) || 0) + amount) })
+      .eq('id', creditId)
+      .select()
+      .single()
+    if (updErr) throw updErr
+    return { refund, credit: updated }
+  } catch (err) {
+    if (isNotReadyError(err)) throw notReadyError(AR_NOT_READY)
+    throw err
+  }
+}
+
+// Void a credit (Admin-only in the app) — only before any of it has
+// been used or refunded; after that the history has to stand.
+async function sbVoidCredit(creditId) {
+  try {
+    const { data: credit, error: credErr } = await supabase
+      .from('customer_credits')
+      .select('*')
+      .eq('id', creditId)
+      .single()
+    if (credErr || !credit) throw new Error('Credit not found.')
+    if (credit.voided) throw new Error('That credit is already void.')
+    if (roundCents(Number(credit.amount_used) || 0) > 0 || roundCents(Number(credit.refunded_amount) || 0) > 0) {
+      throw new Error('A credit that has been used or refunded cannot be voided.')
+    }
+    const { data, error } = await supabase
+      .from('customer_credits')
+      .update({ voided: true })
+      .eq('id', creditId)
+      .select()
+      .single()
+    if (error) throw error
+    return data
+  } catch (err) {
+    if (isNotReadyError(err)) throw notReadyError(AR_NOT_READY)
+    throw err
+  }
+}
+
+// Every credit refund, newest first — the Payments tab merges these in
+// as money out. customer_id is flattened from the credit so the tab
+// can name the customer. Fails soft to empty pre-migration (028 not
+// run yet) so the Payments tab works exactly as before.
+async function sbListCreditRefunds(customerId) {
+  try {
+    let query = supabase
+      .from('credit_refunds')
+      .select('*, customer_credits!inner(customer_id)')
+      .order('refund_date', { ascending: false })
+      .order('created_at', { ascending: false })
+    if (customerId) query = query.eq('customer_credits.customer_id', customerId)
+    const { data, error } = await query
+    if (error) throw error
+    return (data || []).map((r) => {
+      const { customer_credits, ...rest } = r
+      return { ...rest, customer_id: customer_credits?.customer_id || null }
+    })
+  } catch (err) {
+    if (isNotReadyError(err)) return []
+    throw err
+  }
+}
+
+function localReceiveCustomerPayment(customerId, fields, allocations, userId) {
+  const total = roundCents(Number(fields?.amount) || 0)
+  if (!(total > 0)) throw new Error('Enter a payment amount greater than $0.')
+  const rows = (allocations || []).filter((a) => roundCents(Number(a?.amount) || 0) > 0)
+  const allocatedTotal = roundCents(rows.reduce((s, a) => s + roundCents(Number(a.amount) || 0), 0))
+  if (allocatedTotal > total) {
+    throw new Error('Allocations add up to more than the payment — reduce an allocation or raise the payment amount.')
+  }
+  const remainder = roundCents(total - allocatedTotal)
+  const groupId = uid()
+  const now = new Date().toISOString()
+  const payments = rows.map((a) => ({
+    id: uid(),
+    invoice_id: a.invoice_id,
+    amount: roundCents(Number(a.amount) || 0),
+    payment_date: fields.payment_date || todayStr(),
+    method: fields.method || 'Cash',
+    reference: (fields.reference || '').trim() || null,
+    note: (fields.note || '').trim() || null,
+    payment_group_id: groupId,
+    created_by: userId || null,
+    created_at: now,
+  }))
+  if (payments.length) {
+    lsWrite(LS_INVOICE_PAYMENTS, [...payments, ...lsRead(LS_INVOICE_PAYMENTS, [])])
+  }
+  let credit = null
+  if (remainder > 0) {
+    credit = {
+      id: uid(),
+      customer_id: customerId,
+      amount: remainder,
+      amount_used: 0,
+      source: 'unapplied',
+      reference: (fields.reference || '').trim() || null,
+      note: (fields.note || '').trim() || null,
+      refunded_amount: 0,
+      voided: false,
+      created_by: userId || null,
+      created_at: now,
+    }
+    lsWrite(LS_CUSTOMER_CREDITS, [...lsRead(LS_CUSTOMER_CREDITS, []), credit])
+  }
+  const invoices = rows.map((a) => localRecomputeInvoiceBalance(a.invoice_id))
+  return { payments, credit, invoices, remainder }
+}
+
+function localListCustomerCredits(customerId) {
+  return lsRead(LS_CUSTOMER_CREDITS, [])
+    .filter((c) => c.customer_id === customerId)
+    .sort((a, b) => String(a.created_at || '').localeCompare(String(b.created_at || '')))
+}
+
+function localAddCreditMemo(customerId, fields, userId) {
+  const amount = roundCents(Number(fields?.amount) || 0)
+  if (!(amount > 0)) throw new Error('Enter a credit amount greater than $0.')
+  const credit = {
+    id: uid(),
+    customer_id: customerId,
+    amount,
+    amount_used: 0,
+    source: 'credit_memo',
+    reference: (fields.reference || '').trim() || null,
+    note: (fields.note || '').trim() || null,
+    refunded_amount: 0,
+    voided: false,
+    created_by: userId || null,
+    created_at: new Date().toISOString(),
+  }
+  lsWrite(LS_CUSTOMER_CREDITS, [...lsRead(LS_CUSTOMER_CREDITS, []), credit])
+  return credit
+}
+
+function localApplyCredit(invoiceId, amount, userId) {
+  const wanted = roundCents(Number(amount) || 0)
+  if (!(wanted > 0)) throw new Error('Enter a credit amount greater than $0.')
+  const inv = lsRead(LS_INVOICES, []).find((r) => r.id === invoiceId)
+  if (!inv) throw new Error('Invoice not found.')
+  if (!inv.customer_id) throw new Error('This invoice has no customer record, so there is no credit to apply.')
+  const credits = localListCustomerCredits(inv.customer_id)
+  const split = creditApplySplit(credits, wanted)
+  if (!split.ok) throw new Error(split.error)
+  const payment = {
+    id: uid(),
+    invoice_id: invoiceId,
+    amount: wanted,
+    payment_date: todayStr(),
+    method: 'Credit',
+    reference: 'Credit applied',
+    note: null,
+    created_by: userId || null,
+    created_at: new Date().toISOString(),
+  }
+  lsWrite(LS_INVOICE_PAYMENTS, [payment, ...lsRead(LS_INVOICE_PAYMENTS, [])])
+  const all = lsRead(LS_CUSTOMER_CREDITS, [])
+  const updatedCredits = []
+  for (const s of split.splits) {
+    const idx = all.findIndex((c) => c.id === s.credit_id)
+    if (idx >= 0) {
+      all[idx] = { ...all[idx], amount_used: roundCents((Number(all[idx].amount_used) || 0) + s.amount) }
+      updatedCredits.push(all[idx])
+    }
+  }
+  lsWrite(LS_CUSTOMER_CREDITS, all)
+  const invoice = localRecomputeInvoiceBalance(invoiceId)
+  return { payment, invoice, credits: updatedCredits }
+}
+
+function localRefundCredit(creditId, fields, userId) {
+  const amount = roundCents(Number(fields?.amount) || 0)
+  if (!(amount > 0)) throw new Error('Enter a refund amount greater than $0.')
+  const all = lsRead(LS_CUSTOMER_CREDITS, [])
+  const idx = all.findIndex((c) => c.id === creditId)
+  if (idx < 0) throw new Error('Credit not found.')
+  const credit = all[idx]
+  if (amount > creditAvailable(credit)) {
+    throw new Error('That refund is more than the credit still available.')
+  }
+  const refund = {
+    id: uid(),
+    credit_id: creditId,
+    amount,
+    refund_date: fields.refund_date || todayStr(),
+    method: fields.method || 'Cash',
+    reference: (fields.reference || '').trim() || null,
+    note: (fields.note || '').trim() || null,
+    recorded_by: userId || null,
+    created_at: new Date().toISOString(),
+  }
+  lsWrite(LS_CREDIT_REFUNDS, [refund, ...lsRead(LS_CREDIT_REFUNDS, [])])
+  all[idx] = { ...credit, refunded_amount: roundCents((Number(credit.refunded_amount) || 0) + amount) }
+  lsWrite(LS_CUSTOMER_CREDITS, all)
+  return { refund, credit: all[idx] }
+}
+
+function localVoidCredit(creditId) {
+  const all = lsRead(LS_CUSTOMER_CREDITS, [])
+  const idx = all.findIndex((c) => c.id === creditId)
+  if (idx < 0) throw new Error('Credit not found.')
+  const credit = all[idx]
+  if (credit.voided) throw new Error('That credit is already void.')
+  if (roundCents(Number(credit.amount_used) || 0) > 0 || roundCents(Number(credit.refunded_amount) || 0) > 0) {
+    throw new Error('A credit that has been used or refunded cannot be voided.')
+  }
+  all[idx] = { ...credit, voided: true }
+  lsWrite(LS_CUSTOMER_CREDITS, all)
+  return all[idx]
+}
+
+function localListCreditRefunds(customerId) {
+  const credits = lsRead(LS_CUSTOMER_CREDITS, [])
+  const customerOf = new Map(credits.map((c) => [c.id, c.customer_id]))
+  return lsRead(LS_CREDIT_REFUNDS, [])
+    .map((r) => ({ ...r, customer_id: customerOf.get(r.credit_id) || null }))
+    .filter((r) => !customerId || r.customer_id === customerId)
+    .sort((a, b) =>
+      String(b.refund_date || '').localeCompare(String(a.refund_date || '')) ||
+      String(b.created_at || '').localeCompare(String(a.created_at || ''))
+    )
+}
+
 // --- Accounts payable (Phase 3, Dec 21) -----------------------------------
 // Vendor bills: the mirror image of invoice payments. A bill takes as
 // many partial payments as the shop makes; balance_due and status are
@@ -2673,6 +3104,54 @@ export const store = {
   async deletePayment(paymentId, isAdmin) {
     if (!supabaseConfigured) return localDeletePayment(paymentId, isAdmin)
     return sbDeletePayment(paymentId, isAdmin)
+  },
+
+  // --- AR extras: allocations + customer credits (Phase 3, Dec 21) ---
+  // Receive payment splits one check across a customer's open invoices
+  // (payment_group_id); the unapplied remainder becomes a credit.
+  // Credits apply to invoices or refund back out. Loaded on demand,
+  // never in load(). Pre-migration (028) these throw a friendly
+  // not-ready error; counter payment recording above is untouched.
+  async receiveCustomerPayment(customerId, fields, allocations, userId) {
+    if (!supabaseConfigured) return localReceiveCustomerPayment(customerId, fields, allocations, userId)
+    return sbReceiveCustomerPayment(customerId, fields, allocations, userId)
+  },
+
+  async listCustomerCredits(customerId) {
+    if (!supabaseConfigured) return localListCustomerCredits(customerId)
+    return sbListCustomerCredits(customerId)
+  },
+
+  // Admin-only in the app (button renders for Admin only).
+  async addCreditMemo(customerId, fields, userId) {
+    if (!supabaseConfigured) return localAddCreditMemo(customerId, fields, userId)
+    return sbAddCreditMemo(customerId, fields, userId)
+  },
+
+  // Any active user — applying credit is recording a payment.
+  async applyCredit(invoiceId, amount, userId) {
+    if (!supabaseConfigured) return localApplyCredit(invoiceId, amount, userId)
+    return sbApplyCredit(invoiceId, amount, userId)
+  },
+
+  // Admin-only in the app.
+  async refundCredit(creditId, fields, userId) {
+    if (!supabaseConfigured) return localRefundCredit(creditId, fields, userId)
+    return sbRefundCredit(creditId, fields, userId)
+  },
+
+  // Admin-only in the app; refused once any of the credit is used or
+  // refunded.
+  async voidCredit(creditId) {
+    if (!supabaseConfigured) return localVoidCredit(creditId)
+    return sbVoidCredit(creditId)
+  },
+
+  // All credit refunds (money out), newest first — Payments tab.
+  // Fails soft to empty pre-migration. Optional customerId filter.
+  async listCreditRefunds(customerId) {
+    if (!supabaseConfigured) return localListCreditRefunds(customerId)
+    return sbListCreditRefunds(customerId)
   },
 
   // --- Tickets ---

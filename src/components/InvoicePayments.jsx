@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { store } from '../lib/store.js'
 import { fmtDate, money, roundCents, todayStr, isCodTicket, invoicePaymentSummary } from '../lib/tickets.js'
+import { totalCreditAvailable } from '../lib/arExtras.js'
 
 // Payments on an invoice (Phase 3, payments piece). A deposit is just a
 // payment: COD accounts need one when product is ordered, terms accounts
@@ -31,6 +32,13 @@ export default function InvoicePayments({ invoice, isAdmin, userId, readOnly, on
   // changes needed afterwards (Nov 24). Say so outright, or the form's
   // Save button makes it look like the payment is still waiting.
   const [savedMsg, setSavedMsg] = useState('')
+  // Customer credit on account (Dec 21): when this invoice's customer
+  // has credit available, offer to apply it here — any active user who
+  // can record a payment can apply credit (they already see this
+  // invoice's balance; only the available amount needed to apply is
+  // shown). Loads on mount; pre-migration (028) it just stays hidden.
+  const [creditAvail, setCreditAvail] = useState(0)
+  const [creditAmount, setCreditAmount] = useState('')
 
   const invoiceId = invoice?.id
   // A new invoice has no saved total yet — the form's live computed total
@@ -65,6 +73,41 @@ export default function InvoicePayments({ invoice, isAdmin, userId, readOnly, on
   }
 
   useEffect(() => { load() }, [invoiceId]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  const customerId = invoice?.customer_id
+  async function loadCredit() {
+    if (!invoiceId || !customerId) { setCreditAvail(0); return }
+    try {
+      const credits = await store.listCustomerCredits(customerId)
+      setCreditAvail(totalCreditAvailable(credits))
+    } catch {
+      // Not-ready (pre-migration) or any load failure: no credit block,
+      // the payments section works exactly as before.
+      setCreditAvail(0)
+    }
+  }
+
+  useEffect(() => { loadCredit() }, [invoiceId, customerId]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  async function applyCreditNow() {
+    const amt = roundCents(Number(creditAmount) || 0)
+    if (!(amt > 0)) { setError('Enter a credit amount greater than $0.'); return }
+    if (amt > creditAvail) { setError('That is more credit than the customer has available.'); return }
+    setError('')
+    setBusy(true)
+    try {
+      const { payment, invoice: updated } = await store.applyCredit(invoiceId, amt, userId)
+      setPayments((ps) => [payment, ...ps])
+      setCreditAmount('')
+      setSavedMsg(`$${money(amt)} credit applied and saved on ${invoice?.number || 'this invoice'} — no need to hit Save changes.`)
+      await loadCredit()
+      if (updated && onInvoiceUpdated) onInvoiceUpdated(updated)
+    } catch (err) {
+      setError(err.message || 'Could not apply the credit.')
+    } finally {
+      setBusy(false)
+    }
+  }
 
   async function doRecord(amountToRecord) {
     setError('')
@@ -236,6 +279,30 @@ export default function InvoicePayments({ invoice, isAdmin, userId, readOnly, on
               </div>
             </div>
           ))}
+        </div>
+      )}
+      {canRecord && creditAvail > 0 && (
+        <div style={{ borderTop: '1px solid #eee', padding: '10px 0' }}>
+          <div className="row" style={{ alignItems: 'flex-end' }}>
+            <div>
+              <label>Apply credit (${money(creditAvail)} available)</label>
+              <input
+                type="number" min="0" step="0.01" placeholder="0.00" style={{ width: 140 }}
+                value={creditAmount}
+                onChange={(e) => { setCreditAmount(e.target.value); setSavedMsg('') }}
+                onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); applyCreditNow() } }}
+              />
+            </div>
+            <button className="btn secondary" type="button" disabled={busy || !(Number(creditAmount) > 0)} onClick={applyCreditNow}>
+              {busy ? 'Applying…' : 'Apply credit'}
+            </button>
+            {balance > 0 && (
+              <button className="btn secondary small" type="button"
+                onClick={() => setCreditAmount(Math.min(creditAvail, balance).toFixed(2))}>
+                Fill {balance <= creditAvail ? 'balance' : 'all credit'}
+              </button>
+            )}
+          </div>
         </div>
       )}
       {canRecord && (

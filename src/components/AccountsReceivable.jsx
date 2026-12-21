@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react'
-import { fmtDate, money, ticketCustomerName, customerTypeOf, displayInvoiceStatus } from '../lib/tickets.js'
+import { fmtDate, money, roundCents, ticketCustomerName, customerTypeOf, displayInvoiceStatus } from '../lib/tickets.js'
 import { agingBucket, agingBucketLabel, agingSummary, daysPastDue, isAgingInvoice, AGING_BUCKETS } from '../lib/arAging.js'
+import { downloadCsv } from '../lib/csv.js'
 import ComboBox from './ComboBox.jsx'
 import CollapsibleCard from './CollapsibleCard.jsx'
 
@@ -10,9 +11,9 @@ import CollapsibleCard from './CollapsibleCard.jsx'
 // (Complete & bill) — an Open invoice that hasn't been billed yet sits in
 // "Not yet billed", not in Current. Admin-only tab (the App.jsx gate),
 // so summed dollars are allowed here; Sales never sees this tab.
-// Deliberately NOT built here: payment allocations across invoices,
-// customer statements, credit/refund workflows, and export — those are
-// separate follow-ups. A second list below the aging table shows what was
+// Payment allocations, customer credits/refunds, and statements live
+// on the customer profile (Dec 21); the aging CSV export below mirrors
+// the AP aging export. A second list below the aging table shows what was
 // billed today (Nov 25): an invoice counts when its billing date
 // (issue_date) is today — Complete & bill hit, or a Draft issued —
 // whatever its status now (a job billed and paid in full today still
@@ -50,6 +51,36 @@ export default function AccountsReceivable({ data, today, userId, onOpenInvoice 
   const clearFilters = () => { setBucket(''); setFCustomer('') }
   const linkStyle = { background: 'none', border: 0, padding: 0, color: 'var(--orange-dark)', textDecoration: 'underline', font: 'inherit', fontWeight: 700, cursor: 'pointer' }
 
+  function exportAging() {
+    // AR aging summary, one row per customer — the QuickBooks AR Aging
+    // Summary shape, mirroring the AP aging export. Respects the bucket
+    // and customer filters; open invoices only. Walk-in invoices group
+    // under their buyer name (no customer record). "Not Yet Billed" is
+    // its own column so no open money drops out of the export.
+    const headers = ['Customer', 'Not Yet Billed', 'Current', '1-30 Days', '31-60 Days', '61-90 Days', '90+ Days', 'Total Open']
+    const byCustomer = new Map()
+    for (const inv of filtered) {
+      const name = ticketCustomerName(inv, data.customers)
+      if (!byCustomer.has(name)) {
+        byCustomer.set(name, { 'not-billed': 0, current: 0, '1-30': 0, '31-60': 0, '61-90': 0, '90+': 0, total: 0 })
+      }
+      const row = byCustomer.get(name)
+      const bal = roundCents(Number(inv.balance_due ?? inv.total ?? 0))
+      const b = agingBucket(inv, today)
+      row[b] = roundCents(row[b] + bal)
+      row.total = roundCents(row.total + bal)
+    }
+    const rows = [...byCustomer.entries()]
+      .sort((a, b) => a[0].localeCompare(b[0]))
+      .map(([name, r]) => [name, r['not-billed'].toFixed(2), r.current.toFixed(2), r['1-30'].toFixed(2), r['31-60'].toFixed(2), r['61-90'].toFixed(2), r['90+'].toFixed(2), r.total.toFixed(2)])
+    const totals = rows.reduce(
+      (acc, row) => acc.map((v, i) => roundCents(v + (Number(row[i + 1]) || 0))),
+      [0, 0, 0, 0, 0, 0, 0]
+    )
+    rows.push(['TOTAL', ...totals.map((v) => v.toFixed(2))])
+    downloadCsv(`ar-aging-${today}.csv`, headers, rows)
+  }
+
   return (
     <>
     <CollapsibleCard id="ar-aging" userId={userId} title={<>Accounts receivable — {filtered.length}{filtered.length !== aging.length ? ` of ${aging.length}` : ''} invoices</>} label="Accounts receivable">
@@ -81,6 +112,7 @@ export default function AccountsReceivable({ data, today, userId, onOpenInvoice 
           ]}
         />
         {hasFilters && <button type="button" className="btn secondary" onClick={clearFilters}>Clear filters</button>}
+        <button type="button" className="btn secondary" onClick={exportAging} disabled={filtered.length === 0}>Export AR aging (CSV)</button>
       </div>
       {aging.length === 0 ? (
         <p className="muted">No open balances — nothing is owed right now.</p>

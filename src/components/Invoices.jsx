@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { store } from '../lib/store.js'
 import { isOverdue, duplicateTicket, ticketCustomerName, isWalkInTicket, customerTypeOf, fmtDate, isCodTicket, canEditTicket, salespersonNamesOf, money, vehicleFieldsFromSnapshot, displayInvoiceStatus, canCompleteAndBill, invoiceBillingDates, todayStr } from '../lib/tickets.js'
+import { downloadCsv } from '../lib/csv.js'
 import TicketForm from './TicketForm.jsx'
 import TicketPrint from './TicketPrint.jsx'
 import ComboBox from './ComboBox.jsx'
@@ -99,6 +100,26 @@ export default function Invoices({ data, user, profile, isAdmin, settings, onRel
   const open = data.invoices.filter((i) => ['Draft', 'Issued', 'Billed', 'Partially Paid'].includes(i.status))
   const openValue = open.reduce((s, i) => s + Number(i.balance_due ?? i.total ?? 0), 0)
   const overdue = data.invoices.filter((i) => isOverdue(i))
+
+  // CSV export (Dec 21): QuickBooks-labeled columns, plain 1234.56
+  // amounts, exactly the rows the current filters show. Admin-only —
+  // a spreadsheet of balances is summed dollars, and Sales never see
+  // aggregate dollars (they already see each ticket's own total here).
+  function exportCsv() {
+    const headers = ['Invoice', 'Customer', 'Date', 'Due Date', 'Terms', 'Status', 'Total', 'Balance', 'Salesperson']
+    const rows = filtered.map((inv) => [
+      inv.number,
+      customerOf(inv),
+      fmtDate(inv.issue_date || (inv.created_at || '').slice(0, 10)),
+      inv.due_date ? fmtDate(inv.due_date) : '',
+      inv.payment_terms || '',
+      displayInvoiceStatus(inv.status),
+      (Number(inv.total) || 0).toFixed(2),
+      (Number(inv.balance_due ?? inv.total) || 0).toFixed(2),
+      namesOf(inv),
+    ])
+    downloadCsv(`invoices-${todayStr()}.csv`, headers, rows)
+  }
 
   // Issue a Draft invoice (billing date today, due date from terms). The
   // status becomes 'Billed' (Nov 25), not 'Issued': 'Issued' (shown as
@@ -310,6 +331,7 @@ export default function Invoices({ data, user, profile, isAdmin, settings, onRel
         <input type="date" value={fFrom} onChange={(e) => setFFrom(e.target.value)} aria-label="From date" />
         <input type="date" value={fTo} onChange={(e) => setFTo(e.target.value)} aria-label="To date" />
         <label style={{ margin: 0 }}><input type="checkbox" style={{ width: 'auto' }} checked={overdueOnly} onChange={(e) => setOverdueOnly(e.target.checked)} /> Overdue only</label>
+        {isAdmin && <button type="button" className="btn secondary" onClick={exportCsv} disabled={filtered.length === 0}>Export (CSV)</button>}
       </div>
       <div className="table-scroll">
       <table className="list wide">

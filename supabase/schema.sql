@@ -448,6 +448,10 @@ create index if not exists invoice_lines_desc_trgm_idx
 -- invoice_payments (Phase 3, payments piece — migration 016): one row per
 -- payment on an invoice. A deposit is just a payment; the invoice's
 -- balance_due / status are derived from these rows. Delete is Admin-only.
+-- payment_group_id (migration 028): one check split across several
+-- invoices (Receive payment on the customer profile) is one row per
+-- invoice, all sharing a group id. Counter deposits, staged payments,
+-- and credit applications carry no group (null).
 create table if not exists public.invoice_payments (
   id uuid primary key default gen_random_uuid(),
   invoice_id uuid not null references public.invoices (id) on delete cascade,
@@ -456,11 +460,51 @@ create table if not exists public.invoice_payments (
   method text,
   reference text,
   note text,
+  payment_group_id uuid,
   created_by uuid references auth.users (id),
   created_at timestamptz not null default now()
 );
 create index if not exists invoice_payments_invoice_idx
   on public.invoice_payments (invoice_id, payment_date);
+create index if not exists invoice_payments_group_idx
+  on public.invoice_payments (payment_group_id);
+
+-- customer_credits / credit_refunds (Phase 3 completion — migration
+-- 028): money the shop owes a customer. A credit is the unapplied
+-- remainder of a payment (source 'unapplied') or an Admin-entered
+-- credit memo (source 'credit_memo'); available = amount - amount_used
+-- - refunded_amount, and a voided credit is worth $0. Refunds are one
+-- row per refund event so the Payments tab can show money out next to
+-- money in. RLS mirrors invoice_payments (see below).
+create table if not exists public.customer_credits (
+  id uuid primary key default gen_random_uuid(),
+  customer_id uuid not null references public.customers (id),
+  amount numeric(12,2) not null,
+  amount_used numeric(12,2) not null default 0,
+  source text not null check (source in ('unapplied', 'credit_memo')),
+  reference text,
+  note text,
+  refunded_amount numeric(12,2) not null default 0,
+  voided boolean not null default false,
+  created_by uuid,
+  created_at timestamptz not null default now()
+);
+create index if not exists customer_credits_customer_idx
+  on public.customer_credits (customer_id, created_at);
+
+create table if not exists public.credit_refunds (
+  id uuid primary key default gen_random_uuid(),
+  credit_id uuid not null references public.customer_credits (id) on delete cascade,
+  amount numeric(12,2) not null,
+  refund_date date not null default CURRENT_DATE,
+  method text,
+  reference text,
+  note text,
+  recorded_by uuid,
+  created_at timestamptz not null default now()
+);
+create index if not exists credit_refunds_credit_idx
+  on public.credit_refunds (credit_id);
 
 -- ---------------------------------------------------------------------------
 -- payments / payment_allocations (Phase 3 scaffolding — Admin-only
@@ -762,11 +806,12 @@ end;
 $$;
 
 -- Audit customers, vehicles, quotes, invoices (insert + update + delete),
--- plus the AP money tables (migration 027).
+-- plus the AP money tables (migration 027) and the customer credit
+-- tables (migration 028).
 do $$
 declare t text;
 begin
-  for t in select unnest(array['customers','vehicles','quotes','invoices','invoice_payments','vendors','vendor_bills','bill_payments']) loop
+  for t in select unnest(array['customers','vehicles','quotes','invoices','invoice_payments','vendors','vendor_bills','bill_payments','customer_credits','credit_refunds']) loop
     execute format(
       'drop trigger if exists z_audit_log on public.%I; ' ||
       'create trigger z_audit_log after insert or update or delete on public.%I ' ||
@@ -936,6 +981,8 @@ alter table public.quote_revisions enable row level security;
 alter table public.invoices enable row level security;
 alter table public.invoice_lines enable row level security;
 alter table public.invoice_payments enable row level security;
+alter table public.customer_credits enable row level security;
+alter table public.credit_refunds enable row level security;
 alter table public.payments enable row level security;
 alter table public.payment_allocations enable row level security;
 alter table public.vendors enable row level security;
@@ -1162,6 +1209,36 @@ create policy "invoice_payments update active" on public.invoice_payments for up
   using (public.is_active_user()) with check (public.is_active_user());
 drop policy if exists "invoice_payments delete admin" on public.invoice_payments;
 create policy "invoice_payments delete admin" on public.invoice_payments for delete
+  using (public.is_admin());
+
+-- customer_credits / credit_refunds (migration 028): same shape as
+-- invoice_payments — any active user can read / record (applying a
+-- credit at the counter is recording a payment); only Admin can delete.
+-- Credit memos, refunds, and voids are Admin-only in the app on top.
+drop policy if exists "customer_credits read active" on public.customer_credits;
+create policy "customer_credits read active" on public.customer_credits for select
+  using (public.is_active_user());
+drop policy if exists "customer_credits insert active" on public.customer_credits;
+create policy "customer_credits insert active" on public.customer_credits for insert
+  with check (public.is_active_user());
+drop policy if exists "customer_credits update active" on public.customer_credits;
+create policy "customer_credits update active" on public.customer_credits for update
+  using (public.is_active_user()) with check (public.is_active_user());
+drop policy if exists "customer_credits delete admin" on public.customer_credits;
+create policy "customer_credits delete admin" on public.customer_credits for delete
+  using (public.is_admin());
+
+drop policy if exists "credit_refunds read active" on public.credit_refunds;
+create policy "credit_refunds read active" on public.credit_refunds for select
+  using (public.is_active_user());
+drop policy if exists "credit_refunds insert active" on public.credit_refunds;
+create policy "credit_refunds insert active" on public.credit_refunds for insert
+  with check (public.is_active_user());
+drop policy if exists "credit_refunds update active" on public.credit_refunds;
+create policy "credit_refunds update active" on public.credit_refunds for update
+  using (public.is_active_user()) with check (public.is_active_user());
+drop policy if exists "credit_refunds delete admin" on public.credit_refunds;
+create policy "credit_refunds delete admin" on public.credit_refunds for delete
   using (public.is_admin());
 
 -- Financial tables: Admin only. Sales get a hard deny at the database —

@@ -287,6 +287,14 @@ tr:hover td { background: #fafafa; }
 .print-totals tr.print-total-row td { border-top: 2px solid #000; font-size: 15px; }
 .print-thanks { margin-top: 28px; font-weight: 600; }
 .print-small { font-size: 12px; color: #333; }
+/* Customer statement (Dec 21): same print-sheet structure as a ticket,
+   but the tables carry different columns (Invoice/Date/Due/Amount/
+   Balance/Aging) — the invoice number and aging read left, not the
+   centered-quantity / right-aligned-last-column ticket rules. The doc
+   sizes to its content instead of the ticket's fixed page height. */
+.print-doc.statement-doc { min-height: 0; }
+.print-lines.statement-lines td:first-child, .print-lines.statement-lines th:first-child { text-align: left; }
+.print-lines.statement-lines td:last-child, .print-lines.statement-lines th:last-child { text-align: left; }
 
 /* --- Shop chat (dashboard message board, iMessage-style) --- */
 /* Own messages right in blue, everyone else's left in gray with the
@@ -317,6 +325,9 @@ tr:hover td { background: #fafafa; }
   .container { max-width: none; margin: 0; padding: 0; }
   .print-sheet { max-width: none; }
   .print-doc { border: 0; padding: 0; height: 10in; }
+  /* Statements flow to their content (open invoices + 90 days of
+     payments can run past one page) — no fixed ticket height. */
+  .print-doc.statement-doc { height: auto; }
   /* Definite height (not min-height) in print: Chrome's print layout does
      not reliably grow a flex spacer into min-height space, which is why
      the totals only moved halfway. With a definite height the spacer

@@ -11,6 +11,8 @@ import Login, { SetPassword } from './components/Login.jsx'
 import CustomerForm from './components/CustomerForm.jsx'
 import CustomerNotes from './components/CustomerNotes.jsx'
 import CustomerPhotos from './components/CustomerPhotos.jsx'
+import CustomerMoney from './components/CustomerMoney.jsx'
+import CustomerStatement from './components/CustomerStatement.jsx'
 import VehicleForm from './components/VehicleForm.jsx'
 import ImportCustomers from './components/ImportCustomers.jsx'
 import Quotes from './components/Quotes.jsx'
@@ -85,6 +87,9 @@ export default function App() {
   const [highlightContactId, setHighlightContactId] = useState(null)
   const [vehicleFilter, setVehicleFilter] = useState('')
   const [selectedCustomerId, setSelectedCustomerId] = useState(null)
+  // Customer statement print view (Dec 21, Admin-only): holds the
+  // customer id whose statement is open; Close returns to the profile.
+  const [statementCustomerId, setStatementCustomerId] = useState(null)
   // Customer profile: each history section (Invoices / Vehicles / Quotes)
   // shows the most recent 5, expanding to the full list independently.
   const [showAllProfileInvoices, setShowAllProfileInvoices] = useState(false)
@@ -466,6 +471,7 @@ export default function App() {
   function openCustomerProfile(customerId, contactId = null) {
     setSelectedCustomerId(customerId)
     setHighlightContactId(contactId)
+    setStatementCustomerId(null)
   }
   // Dashboard (the sales home page): today's tickets, and the open quotes
   // to chase. Dates use the shop's local day, not UTC — an evening ticket
@@ -774,6 +780,17 @@ export default function App() {
                 onDelete={isAdmin && editingCustomer?.id ? () => handleDeleteCustomer(editingCustomer.id, editingCustomer.company) : undefined}
               />
             ) : selectedCustomer ? (
+              statementCustomerId === selectedCustomer.id && isAdmin ? (
+                <CustomerStatement
+                  key={selectedCustomer.id}
+                  customer={selectedCustomer}
+                  contacts={data.contacts}
+                  addresses={data.addresses}
+                  invoices={profileInvoices}
+                  today={todayStr}
+                  onClose={() => setStatementCustomerId(null)}
+                />
+              ) : (
               <>
               <div className="profile-wrap">
                 {selectedCustomer.flag && (
@@ -807,12 +824,26 @@ export default function App() {
                   </div>
                   <div className="row" style={{ marginTop: 12 }}>
                     <button className="btn" onClick={() => setEditingCustomer(selectedCustomer)}>Edit customer</button>
+                    {isAdmin && (
+                      <button className="btn secondary" onClick={() => setStatementCustomerId(selectedCustomer.id)}>Statement</button>
+                    )}
                   </div>
                 </div>
                 <div className="profile-duo">
                   <CustomerNotes key={selectedCustomer.id} customerId={selectedCustomer.id} userId={user?.id} profiles={data.profiles} />
                   <CustomerPhotos key={selectedCustomer.id} customerId={selectedCustomer.id} userId={user?.id} />
                 </div>
+                {/* Money (Dec 21): open balance, Receive payment, credits —
+                    Admin-only (credit balances are aggregate dollars). */}
+                {isAdmin && (
+                  <CustomerMoney
+                    key={selectedCustomer.id}
+                    customer={selectedCustomer}
+                    invoices={profileInvoices}
+                    userId={user?.id}
+                    onReload={loadData}
+                  />
+                )}
                 <div className="ticket-section">
                   <h3 style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                     <span>Invoices ({profileInvoices.length})</span>
@@ -889,6 +920,7 @@ export default function App() {
                 </div>
               </div>
               </>
+              )
             ) : (
               <CollapsibleCard id="customers-list" userId={user?.id} title={customersView === 'people' ? `People (${people.length})` : `Companies (${customers.length})`} label="Customers list" headerExtra={<button className="btn" onClick={() => setEditingCustomer(null)}>+ New customer</button>}>
                 <div className="row" style={{ marginTop: 12 }} role="group" aria-label="Customers view">
