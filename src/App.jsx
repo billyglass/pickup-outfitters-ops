@@ -26,6 +26,7 @@ import ShopChat from './components/ShopChat.jsx'
 import Payments from './components/Payments.jsx'
 import AccountsReceivable from './components/AccountsReceivable.jsx'
 import AccountsPayable from './components/AccountsPayable.jsx'
+import Reports from './components/Reports.jsx'
 import EndOfDay from './components/EndOfDay.jsx'
 import CollapsibleCard, { useCollapsed, CollapseButton } from './components/CollapsibleCard.jsx'
 
@@ -48,16 +49,6 @@ const TABS = [
   { id: 'import', label: 'Import', admin: true },
   { id: 'settings', label: 'Settings', admin: true },
 ]
-
-function Placeholder({ id, userId, title, phase, children }) {
-  return (
-    <CollapsibleCard id={id} userId={userId} title={title} label={title}>
-      <p className="pill">{phase} — coming next</p>
-      <p className="muted">{children}</p>
-      <p className="muted">No data is shown here yet, and no placeholder or fake numbers are used.</p>
-    </CollapsibleCard>
-  )
-}
 
 export default function App() {
   const [user, setUser] = useState(null)
@@ -668,7 +659,7 @@ export default function App() {
             </CollapsibleCard>
             <SalesDashboard data={data} today={todayStr} userId={user?.id} onOpenTicket={openTicket} onOpenCustomer={(id) => { openCustomerProfile(id); setTab('customers') }} onOpenProducts={() => setTab('products')} />
             {isAdmin && (
-              <AdminMetrics data={data} today={todayStr} userId={user?.id} onOpenCustomer={(id) => { openCustomerProfile(id); setTab('customers') }} />
+              <AdminMetrics data={data} today={todayStr} userId={user?.id} onOpenCustomer={(id) => { openCustomerProfile(id); setTab('customers') }} onOpenInvoice={(inv) => openTicket('invoice', inv.id, 'view')} />
             )}
           </div>
         )}
@@ -1096,10 +1087,7 @@ export default function App() {
           <AccountsPayable data={data} today={todayStr} userId={user?.id} />
         )}
         {tab === 'reports' && isAdmin && (
-          <Placeholder id="placeholder-reports" userId={user?.id} title="Reports" phase="Phase 4">
-            Sales invoiced vs. payments collected, aging, customer and salesperson reporting,
-            quote conversion, AP totals, tax summaries, and gross profit only where cost is known.
-          </Placeholder>
+          <Reports data={data} today={todayStr} userId={user?.id} onOpenInvoice={(inv) => openTicket('invoice', inv.id, 'view')} onOpenCustomer={(id) => { openCustomerProfile(id); setTab('customers') }} onJumpTab={setTab} />
         )}
         {tab === 'import' && isAdmin && (
           <>

@@ -67,6 +67,10 @@ table.list { min-width: 1180px; }
 /* Invoices has 10 columns plus a wide actions row — it gets more room
    than Quotes so nothing squeezes. Narrow screens scroll sideways. */
 table.list.wide { min-width: 1360px; }
+/* Report + drill-down tables (Phase 4): fewer columns than the ticket
+   lists, so they don't need the full list width to sit on one line. */
+table.list.report { min-width: 720px; }
+table.list tfoot td { border-top: 2px solid var(--grey-300); border-bottom: 0; }
 table.list td.nowrap, table.list th.nowrap { white-space: nowrap; }
 table.list td.num, table.list th.num { text-align: right; white-space: nowrap; }
 table.list td.customer { max-width: 240px; }
@@ -254,6 +258,9 @@ tr:hover td { background: #fafafa; }
 .month-value { font-size: 12px; color: var(--grey-700); white-space: nowrap; }
 .month-bar { width: 100%; max-width: 52px; background: var(--orange); border-radius: 4px 4px 0 0; }
 .month-label { font-size: 12px; color: var(--grey-700); }
+/* Month columns double as drill-down buttons (Phase 4). */
+button.month-col { background: none; border: 0; font: inherit; cursor: pointer; padding: 0; }
+button.month-col:hover .month-label { color: var(--orange-dark); text-decoration: underline; }
 @media (max-width: 700px) { .metric-row { grid-template-columns: 1fr; gap: 2px; } .metric-value { text-align: left; } }
 /* --- Print: template layout, grayscale only (black / white / grays,
    no color) so it prints on the shop's B&W printer. The doc is a flex
@@ -454,6 +461,7 @@ tr:hover td { background: #fafafa; }
   .dark table:not(.print-lines):not(.print-meta):not(.print-totals) tbody tr:nth-child(even) td { background: #262626; }
   .dark table:not(.print-lines):not(.print-meta):not(.print-totals) th, .dark table:not(.print-lines):not(.print-meta):not(.print-totals) td { border-bottom-color: #333; }
   .dark table:not(.print-lines):not(.print-meta):not(.print-totals) thead th { background: #242424; }
+  .dark table.list tfoot td { border-top-color: #555; }
   .dark th, .dark td { border-bottom-color: #333; }
   /* Div list rows: same alternating tint as the tables. */
   .dark .result-row:nth-of-type(even), .dark .zebra-row:nth-of-type(even) { background: #262626; }
