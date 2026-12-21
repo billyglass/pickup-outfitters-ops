@@ -93,6 +93,7 @@ export default function AdminMetrics({ data, today, userId, onOpenCustomer, onOp
       </div>
       <div className="collapse-body" style={collapsedAll ? { display: 'none' } : undefined}>
       <p className="muted small" style={{ marginTop: -8 }}>Admin only — sales users don&apos;t see this section. Click any figure to see the invoices behind it.</p>
+      <p className="muted small" style={{ marginTop: -8 }}>Basis: invoices in the period by billed date (created date for an Open invoice not yet billed), Drafts included, Void excluded. Collected here is invoice-basis — total minus balance on those invoices as of today — so it won&apos;t tie to Net collected in Reports/Payments, which counts money received in the period.</p>
 
       <div className="row-between" style={{ marginBottom: 8 }}>
         <h3 style={{ margin: 0, fontSize: 15 }}>Key figures</h3>

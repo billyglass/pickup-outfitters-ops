@@ -2327,18 +2327,37 @@ async function sbReceiveCustomerPayment(customerId, fields, allocations, userId)
     }
     let credit = null
     if (remainder > 0) {
-      const { data, error } = await supabase
+      // Bug hunt batch 4 (H-24/C-9): the remainder credit carries the
+      // split group id + the date/method the money was received, so
+      // the full check can be named and the remainder counts as
+      // collected on the right day (migration 032). Legacy fallback
+      // only runs pre-031; if 032 has not run either, the insert
+      // fails on the unknown columns and retries without them —
+      // receiving the payment must never break in a deploy window.
+      const creditRow = {
+        customer_id: customerId,
+        amount: remainder,
+        source: 'unapplied',
+        reference,
+        note,
+        payment_group_id: groupId,
+        payment_date: paymentDate,
+        method,
+        created_by: userId || null,
+      }
+      let { data, error } = await supabase
         .from('customer_credits')
-        .insert({
-          customer_id: customerId,
-          amount: remainder,
-          source: 'unapplied',
-          reference,
-          note,
-          created_by: userId || null,
-        })
+        .insert(creditRow)
         .select()
         .single()
+      if (error && isNotReadyError(error)) {
+        const { payment_group_id, payment_date, method: _m, ...legacyRow } = creditRow
+        ;({ data, error } = await supabase
+          .from('customer_credits')
+          .insert(legacyRow)
+          .select()
+          .single())
+      }
       if (error) throw error
       credit = data
     }
@@ -2578,6 +2597,26 @@ async function sbListCreditRefunds(customerId) {
   }
 }
 
+// Every customer credit, oldest first — the collected-money surfaces
+// (Payments tab, End of Day, Reports) need the unapplied remainders
+// to count money received that no invoice absorbed (bug hunt C-9),
+// and the Payments tab needs remainder group ids to name the full
+// split check (H-24). select('*') tolerates the migration-032 columns
+// being absent; fails soft to empty pre-028 like refunds.
+async function sbListAllCredits() {
+  try {
+    const { data, error } = await supabase
+      .from('customer_credits')
+      .select('*')
+      .order('created_at', { ascending: true })
+    if (error) throw error
+    return data || []
+  } catch (err) {
+    if (isNotReadyError(err)) return []
+    throw err
+  }
+}
+
 function localReceiveCustomerPayment(customerId, fields, allocations, userId) {
   const total = roundCents(Number(fields?.amount) || 0)
   if (!(total > 0)) throw new Error('Enter a payment amount greater than $0.')
@@ -2637,6 +2676,11 @@ function localReceiveCustomerPayment(customerId, fields, allocations, userId) {
       source: 'unapplied',
       reference: (fields.reference || '').trim() || null,
       note: (fields.note || '').trim() || null,
+      // Bug hunt batch 4 (H-24/C-9): group + received date/method,
+      // mirroring migration 032 so local mode teaches the same rules.
+      payment_group_id: groupId,
+      payment_date: fields.payment_date || todayStr(),
+      method: fields.method || 'Cash',
       refunded_amount: 0,
       voided: false,
       created_by: userId || null,
@@ -2665,6 +2709,10 @@ function localAddCreditMemo(customerId, fields, userId) {
     source: 'credit_memo',
     reference: (fields.reference || '').trim() || null,
     note: (fields.note || '').trim() || null,
+    // A memo was never received money — no group/date/method (C-9).
+    payment_group_id: null,
+    payment_date: null,
+    method: null,
     refunded_amount: 0,
     voided: false,
     created_by: userId || null,
@@ -2754,6 +2802,11 @@ function localVoidCredit(creditId) {
   all[idx] = { ...credit, voided: true }
   lsWrite(LS_CUSTOMER_CREDITS, all)
   return all[idx]
+}
+
+function localListAllCredits() {
+  return lsRead(LS_CUSTOMER_CREDITS, [])
+    .sort((a, b) => String(a.created_at || '').localeCompare(String(b.created_at || '')))
 }
 
 function localListCreditRefunds(customerId) {
@@ -4000,6 +4053,14 @@ export const store = {
   async listCreditRefunds(customerId) {
     if (!supabaseConfigured) return localListCreditRefunds(customerId)
     return sbListCreditRefunds(customerId)
+  },
+
+  // All customer credits, oldest first — collected-money surfaces
+  // (unapplied remainders count as collected when received, C-9).
+  // Fails soft to empty pre-migration.
+  async listAllCredits() {
+    if (!supabaseConfigured) return localListAllCredits()
+    return sbListAllCredits()
   },
 
   // --- Tickets ---

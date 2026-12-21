@@ -287,20 +287,7 @@ export function recentPayments(payments, today, days = 90) {
     )
 }
 
-// Split-payment groups (allocations): one check split across invoices
-// is several payment rows sharing a payment_group_id. The Payments tab
-// marks each row with the group total so one check can be matched to
-// its rows during reconciliation. Returns a Map of group id ->
-// { total, count }. Rows without a group (counter deposits, staged
-// payments, credit applications) are not in the map.
-export function paymentGroupTotals(payments) {
-  const groups = new Map()
-  for (const p of payments || []) {
-    if (!p?.payment_group_id) continue
-    const g = groups.get(p.payment_group_id) || { total: 0, count: 0 }
-    g.total = roundCents(g.total + (Number(p.amount) || 0))
-    g.count += 1
-    groups.set(p.payment_group_id, g)
-  }
-  return groups
-}
+// Split-payment groups live in collected.js now (bug hunt batch 4,
+// H-24: the group total includes the unapplied remainder credit, not
+// just the payment rows). Re-exported so existing imports keep working.
+export { paymentGroupTotals } from './collected.js'

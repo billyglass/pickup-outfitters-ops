@@ -1,4 +1,5 @@
 import { computeTotals, roundCents, TAX_RATE_DEFAULT, fmtDate, chatTime } from './tickets.js'
+import { collectedSummary, isCollectedPayment, isCreditMethod, isVoidInvoicePayment, isUnappliedRemainder, unappliedReceived } from './collected.js'
 
 // End-of-day sheet (Nov 25, 2026) — pure helpers. Mirrors Bill's
 // spreadsheet exactly: Profit = Sale − Cost, % = Profit / Sale; Labor and
@@ -37,28 +38,45 @@ export function profitFor(sale, cost) {
   return { profit: roundCents(s - c), pct: s > 0 ? roundCents(s - c) / s : null }
 }
 
-// One row per invoice with at least one payment on the date: two payments
-// on the same invoice the same day are ONE row. Payments on another day
-// are excluded. payment_date is a YYYY-MM-DD date, so a plain string
-// comparison is right (no timezone math).
-export function collectRowsForDate(payments, date) {
+// One row per invoice with money COLLECTED on the date (bug hunt
+// C-9): real-method payments only — a Credit application is not money
+// received that day, and a payment on a Void invoice never counts.
+// Two payments on the same invoice the same day are ONE row. An
+// invoice whose only activity that day was a credit application gets
+// no auto row (it can still be added by number to enter its cost);
+// when an invoice has both, creditApplied rides along so the sheet
+// can mark it without counting it. payment_date is a YYYY-MM-DD
+// date, so a plain string comparison is right (no timezone math).
+export function collectRowsForDate(payments, date, invoices) {
   const byInvoice = new Map()
+  const ensure = (id) => {
+    if (!byInvoice.has(id)) byInvoice.set(id, { invoiceId: id, collected: 0, creditApplied: 0 })
+    return byInvoice.get(id)
+  }
   for (const p of payments || []) {
     if (String(p.payment_date || '').slice(0, 10) !== date) continue
-    const id = p.invoice_id
-    if (!id) continue
-    byInvoice.set(id, roundCents((byInvoice.get(id) || 0) + (Number(p.amount) || 0)))
+    if (!p.invoice_id) continue
+    if (isCollectedPayment(p, invoices)) {
+      const row = ensure(p.invoice_id)
+      row.collected = roundCents(row.collected + (Number(p.amount) || 0))
+    } else if (isCreditMethod(p.method) && !isVoidInvoicePayment(p, invoices)) {
+      const row = ensure(p.invoice_id)
+      row.creditApplied = roundCents(row.creditApplied + (Number(p.amount) || 0))
+    }
   }
-  return [...byInvoice.entries()].map(([invoiceId, collected]) => ({ invoiceId, collected }))
+  return [...byInvoice.values()].filter((r) => r.collected > 0)
 }
 
-// Cash in the door on the date: every payment dated that day, whatever
-// invoice it belongs to (even one since deleted — the money was still
-// collected).
-export function cashCollectedOn(payments, date) {
-  return roundCents((payments || [])
-    .filter((p) => String(p.payment_date || '').slice(0, 10) === date)
-    .reduce((s, p) => s + (Number(p.amount) || 0), 0))
+// Cash in the door on the date, NET (bug hunt C-9): the shared
+// collected rule for that single day — real-method payments on
+// non-Void invoices + unapplied remainders received that day −
+// refunds paid out that day. Ties to the Payments tab and Reports
+// for the same date.
+export function cashCollectedOn(payments, date, { credits = [], refunds = [], invoices = [] } = {}) {
+  return collectedSummary({
+    payments, credits, refunds, invoices,
+    bounds: { start: date, end: date },
+  }).netCollected
 }
 
 // Match an invoice by its number or any previous number (renumbered
@@ -146,27 +164,42 @@ export function calendarCells(year, month, activeDates, todayStr) {
   return weeks
 }
 
-// Past days (Nov 25): one summary per date with any activity — a payment
-// collected or an invoice billed that day — newest first, capped at the
-// most recent 60 such days so the list never runs away. This is how Bill
-// checks historically whether a day (e.g. New Year's Eve) was worth
-// being open: pick the date and the sheet above loads it. Money figures
-// follow the same rules as the sold square (profit only across costed
-// invoices); a payment on a since-deleted invoice still counts toward
-// that day's cash, because the money was still collected.
-export function dayHistory(payments, invoices, linesByInvoice, taxRate, costOf) {
+// Past days (Nov 25): one summary per date with any activity — money
+// collected or an invoice billed that day — newest first, capped at
+// the most recent 60 such days so the list never runs away. This is
+// how Bill checks historically whether a day (e.g. New Year's Eve)
+// was worth being open: pick the date and the sheet above loads it.
+// Money figures follow the same rules as the sold square (profit only
+// across costed invoices); Cash is NET collected under the shared
+// rule (bug hunt C-9) — real-method payments on non-Void invoices +
+// unapplied remainders received − refunds — matching the sheet's cash
+// line for that date exactly.
+export function dayHistory(payments, invoices, linesByInvoice, taxRate, costOf, { credits = [], refunds = [] } = {}) {
   const byDate = new Map()
   const ensure = (d) => {
-    if (!byDate.has(d)) byDate.set(d, { date: d, collectedIds: new Set(), cash: 0, billed: [] })
+    if (!byDate.has(d)) byDate.set(d, { date: d, collectedIds: new Set(), billed: [] })
     return byDate.get(d)
   }
   for (const p of payments || []) {
     const d = String(p.payment_date || '').slice(0, 10)
     if (!d) continue
-    const e = ensure(d)
-    if (p.invoice_id) e.collectedIds.add(p.invoice_id)
-    e.cash = roundCents(e.cash + (Number(p.amount) || 0))
+    if (isCollectedPayment(p, invoices) && p.invoice_id) {
+      ensure(d).collectedIds.add(p.invoice_id)
+    }
   }
+  // A day whose only money activity was an unapplied remainder or a
+  // refund still belongs in the history (its cash line is non-zero).
+  const moneyDates = new Set()
+  for (const c of credits || []) {
+    if (!isUnappliedRemainder(c)) continue
+    const d = unappliedReceived(c, payments).date
+    if (d) moneyDates.add(d)
+  }
+  for (const r of refunds || []) {
+    const d = String(r.refund_date || '').slice(0, 10)
+    if (d) moneyDates.add(d)
+  }
+  for (const d of moneyDates) ensure(d)
   for (const inv of invoices || []) {
     if (inv.status === 'Void') continue
     const d = String(inv.issue_date || '').slice(0, 10)
@@ -182,7 +215,7 @@ export function dayHistory(payments, invoices, linesByInvoice, taxRate, costOf) 
       return {
         date: e.date,
         collectedCount: e.collectedIds.size,
-        cash: e.cash,
+        cash: cashCollectedOn(payments, e.date, { credits, refunds, invoices }),
         billedCount: s.count,
         totalSold: s.totalSold,
         totalCost: s.totalCost,

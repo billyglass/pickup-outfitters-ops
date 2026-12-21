@@ -5,9 +5,11 @@
 // Aggregation lives in src/lib/reports.js; this component loads the
 // on-demand data (payments, refunds, AP) and renders.
 //
-// Date bases (also stated in the UI): sales/tax/profit on billed date,
-// collections on payment date (ties to the Payments tab), vendor
-// Billed on bill date and Paid on payment date (the 1099 number).
+// Date bases (also stated in the UI): sales/tax/profit on billed date
+// (created date for an Open invoice not yet billed), collections net
+// under the shared collected rule (src/lib/collected.js — ties to the
+// Payments tab and End of Day), vendor Billed on bill date and Paid
+// on payment date (the 1099 number).
 import { useEffect, useMemo, useState } from 'react'
 import { store } from '../lib/store.js'
 import { downloadCsv } from '../lib/csv.js'
@@ -17,7 +19,6 @@ import { AP_BUCKETS, apAgingSummary, apBucketLabel } from '../lib/ap.js'
 import {
   REPORT_PERIODS,
   invoicesForMonth,
-  monthKeyOf,
   paymentsByMethod,
   profitReport,
   reportPeriodBounds,
@@ -27,8 +28,10 @@ import {
   salesTaxReport,
   topProducts,
   vendorSpend,
+  vendorSpendTotals,
   yearPeriodKind,
 } from '../lib/reports.js'
+import { collectedSummary } from '../lib/collected.js'
 import CollapsibleCard from './CollapsibleCard.jsx'
 import DrillDown, { invoiceDrill } from './DrillDown.jsx'
 
@@ -41,6 +44,7 @@ export default function Reports({ data, today, userId, onOpenInvoice, onOpenCust
   const [customEnd, setCustomEnd] = useState('')
   const [payments, setPayments] = useState([])
   const [refunds, setRefunds] = useState([])
+  const [credits, setCredits] = useState([])
   const [payError, setPayError] = useState('')
   const [ap, setAp] = useState({ vendors: [], bills: [], billPayments: [] })
   const [apState, setApState] = useState('loading') // loading | ready | not-ready | error
@@ -51,10 +55,15 @@ export default function Reports({ data, today, userId, onOpenInvoice, onOpenCust
     let live = true
     ;(async () => {
       try {
-        const [pays, refs] = await Promise.all([store.listAllPayments(), store.listCreditRefunds()])
+        const [pays, refs, creds] = await Promise.all([
+          store.listAllPayments(),
+          store.listCreditRefunds(),
+          store.listAllCredits(),
+        ])
         if (!live) return
         setPayments(pays)
         setRefunds(refs)
+        setCredits(creds)
       } catch (err) {
         if (live) setPayError(err.message || 'Could not load payments.')
       }
@@ -92,11 +101,17 @@ export default function Reports({ data, today, userId, onOpenInvoice, onOpenCust
   const yearKind = yearPeriodKind(period, bounds, today)
   const paidLabel = yearKind === 'full' ? 'Paid (1099 total)' : yearKind === 'ytd' ? 'Paid (1099 YTD)' : 'Paid'
 
-  const summary = useMemo(() => salesSummary(data.invoices, payments, bounds, today), [data.invoices, payments, bounds, today])
+  const summary = useMemo(
+    () => salesSummary(data.invoices, payments, bounds, today, { credits, refunds }),
+    [data.invoices, payments, credits, refunds, bounds, today]
+  )
   const bySalesman = useMemo(() => salesBySalesman(summary.invoices, data.profiles), [summary.invoices, data.profiles])
   const byCustomer = useMemo(() => salesByCustomer(summary.invoices, data.customers), [summary.invoices, data.customers])
   const products = useMemo(() => topProducts(summary.invoices, data.invoiceLines), [summary.invoices, data.invoiceLines])
-  const byMethod = useMemo(() => paymentsByMethod(payments, refunds, bounds), [payments, refunds, bounds])
+  const byMethod = useMemo(
+    () => paymentsByMethod(payments, refunds, bounds, { credits, invoices: data.invoices }),
+    [payments, refunds, credits, data.invoices, bounds]
+  )
   const tax = useMemo(() => salesTaxReport(data.invoices, data.invoiceLines, bounds, today), [data.invoices, data.invoiceLines, bounds, today])
   const profit = useMemo(
     () => profitReport(data.invoices, data.invoiceLines, bounds, today, data.settings?.tax_rate),
@@ -106,6 +121,7 @@ export default function Reports({ data, today, userId, onOpenInvoice, onOpenCust
     () => (apState === 'ready' ? vendorSpend(ap.vendors, ap.bills, ap.billPayments, bounds) : []),
     [ap, apState, bounds]
   )
+  const vendorTotals = useMemo(() => vendorSpendTotals(vendorRows), [vendorRows])
   const arAging = useMemo(() => agingSummary(data.invoices, today), [data.invoices, today])
   const apAging = useMemo(
     () => (apState === 'ready' ? apAgingSummary(ap.bills, today) : null),
@@ -151,6 +167,68 @@ export default function Reports({ data, today, userId, onOpenInvoice, onOpenCust
           }
         }),
     })
+  // Collected drill-down (bug hunt C-9): the exact money behind a net
+  // collected figure — real payments + unapplied remainders − refunds,
+  // footer footing to the clicked number.
+  const drillCollected = (source, key, title, c, footerLabel = 'Net collected') => {
+    const payRows = (c.paymentItems || []).map((p) => {
+      const inv = invoiceById.get(p.invoice_id)
+      return {
+        key: p.id,
+        date: p.payment_date,
+        amount: Number(p.amount) || 0,
+        cells: [
+          fmtDate(p.payment_date),
+          inv && onOpenInvoice
+            ? <button type="button" className="metric-link" onClick={() => onOpenInvoice(inv)} title="Open invoice">{inv.number}</button>
+            : inv?.number || '—',
+          inv ? ticketCustomerName(inv, data.customers) : '—',
+          p.method || '—',
+          p.reference || '—',
+          profileName(p.created_by),
+          `$${money(p.amount)}`,
+        ],
+      }
+    })
+    const unappliedRows = (c.unappliedItems || []).map((x) => ({
+      key: `unapplied-${x.credit.id}`,
+      date: x.date,
+      amount: x.amount,
+      cells: [
+        fmtDate(x.date),
+        <span className="pill">On account</span>,
+        (data.customers || []).find((cu) => cu.id === x.credit.customer_id)?.company || '—',
+        x.method,
+        x.credit.reference || '—',
+        profileName(x.credit.created_by),
+        `$${money(x.amount)}`,
+      ],
+    }))
+    const refundRows = (c.refundItems || []).map((r) => ({
+      key: `refund-${r.id}`,
+      date: r.refund_date,
+      amount: -(Number(r.amount) || 0),
+      cells: [
+        fmtDate(r.refund_date),
+        <span className="pill">Refund</span>,
+        (data.customers || []).find((cu) => cu.id === r.customer_id)?.company || '—',
+        r.method || '—',
+        r.reference || '—',
+        profileName(r.recorded_by),
+        `−$${money(r.amount)}`,
+      ],
+    }))
+    toggleDrill({
+      source, key, title, footerLabel, countLabel: 'items',
+      subtitle: `${boundsLabel} — money received, minus refunds. Credit applied and void-invoice payments never count.`,
+      columns: [
+        { label: 'Date' }, { label: 'Invoice' }, { label: 'Customer' },
+        { label: 'Method' }, { label: 'Reference' }, { label: 'Recorded by' }, { label: 'Amount', num: true },
+      ],
+      rows: [...payRows, ...unappliedRows, ...refundRows]
+        .sort((a, b) => String(b.date || '').localeCompare(String(a.date || ''))),
+    })
+  }
   const drillRefunds = () =>
     toggleDrill({
       source: 'payments', key: 'refunds', title: `Refunds — $${money(byMethod.refunds.total)} out`,
@@ -244,18 +322,18 @@ export default function Reports({ data, today, userId, onOpenInvoice, onOpenCust
       <CollapsibleCard
         id="reports-sales" userId={userId} title="Sales summary" label="Sales summary"
         headerExtra={exportBtn(() => downloadCsv(`sales-summary-${fileTag}.csv`,
-          ['Month', 'Invoices', 'Billed', 'Collected', 'Tax'],
+          ['Month', 'Invoices', 'Billed', 'Net collected', 'Tax'],
           [...summary.months.map((m) => [m.label, m.count, amt(m.billed), amt(m.collected), amt(m.tax)]),
            ['TOTAL', summary.kpis.count, amt(summary.kpis.billed), amt(summary.kpis.collected), amt(summary.kpis.tax)]]),
           summary.months.length === 0)}
       >
-        <p className="muted small">Billed, tax, and count by billed date (Draft and Void excluded). Collected by payment date — it ties to Payments by method below and the Payments tab. Click a figure or month for the records behind it.</p>
+        <p className="muted small">Billed, tax, and count by billed date — an Open invoice not yet billed counts on its created date; Draft and Void excluded. Net collected is money actually received in the period (real payments plus anything left on account, minus refunds; credit applied never counts again) and ties to Payments by method, the Payments tab, and End of Day. Click a figure or month for the records behind it.</p>
         <div className="stat-strip">
           <button type="button" className="stat" title="See the invoices behind this number" onClick={() => drillInvoices('sales', 'kpi-billed', `Total billed — $${money(summary.kpis.billed)}`, summary.invoices, 'Total', (i) => Number(i.total || 0), 'Total billed')}>
             <span className="num">${money(summary.kpis.billed)}</span><span className="label">Total billed</span>
           </button>
-          <button type="button" className="stat" title="See the payments behind this number" onClick={() => drillPayments('sales', 'kpi-collected', `Collected — $${money(summary.kpis.collected)}`, summary.payments, 'Collected')}>
-            <span className="num">${money(summary.kpis.collected)}</span><span className="label">Collected</span>
+          <button type="button" className="stat" title="See the money behind this number" onClick={() => drillCollected('sales', 'kpi-collected', `Net collected — $${money(summary.kpis.collected)}`, summary.collected)}>
+            <span className="num">${money(summary.kpis.collected)}</span><span className="label">Net collected</span>
           </button>
           <button type="button" className="stat" title="See the invoices behind this number" onClick={() => drillInvoices('sales', 'kpi-tax', `Tax collected — $${money(summary.kpis.tax)}`, summary.invoices.filter((i) => Number(i.tax_total || 0) !== 0), 'Tax', (i) => Number(i.tax_total || 0), 'Tax collected')}>
             <span className="num">${money(summary.kpis.tax)}</span><span className="label">Tax collected</span>
@@ -270,7 +348,7 @@ export default function Reports({ data, today, userId, onOpenInvoice, onOpenCust
         ) : (
           <div className="table-scroll">
             <table className="list report">
-              <thead><tr><th>Month</th><th className="num">Invoices</th><th className="num">Billed</th><th className="num">Collected</th><th className="num">Tax</th></tr></thead>
+              <thead><tr><th>Month</th><th className="num">Invoices</th><th className="num">Billed</th><th className="num">Net collected</th><th className="num">Tax</th></tr></thead>
               <tbody>
                 {summary.months.map((m) => (
                   <tr key={m.key}>
@@ -282,7 +360,13 @@ export default function Reports({ data, today, userId, onOpenInvoice, onOpenCust
                     <td className="num">{m.count}</td>
                     <td className="num">${money(m.billed)}</td>
                     <td className="num">
-                      <button type="button" className="metric-link" title="See this month's payments" onClick={() => drillPayments('sales', `month-pay-${m.key}`, `Collected in ${m.label} — $${money(m.collected)}`, summary.payments.filter((p) => monthKeyOf(p.payment_date) === m.key), 'Collected')}>
+                      <button type="button" className="metric-link" title="See this month's collected money" onClick={() => drillCollected('sales', `month-pay-${m.key}`, `Net collected in ${m.label} — $${money(m.collected)}`, collectedSummary({
+                        payments, credits, refunds, invoices: data.invoices,
+                        bounds: {
+                          start: bounds.start && bounds.start > `${m.key}-01` ? bounds.start : `${m.key}-01`,
+                          end: bounds.end && bounds.end < `${m.key}-31` ? bounds.end : `${m.key}-31`,
+                        },
+                      }))}>
                         ${money(m.collected)}
                       </button>
                     </td>
@@ -313,7 +397,7 @@ export default function Reports({ data, today, userId, onOpenInvoice, onOpenCust
           bySalesman.map((r) => [r.name, r.invoiceCount, amt(r.billed), amt(r.collected), amt(r.open)])),
           bySalesman.length === 0)}
       >
-        <p className="muted small">By billed date. A ticket shared by two salesmen counts in full for each of them. Collected and Open are on these invoices as of today.</p>
+        <p className="muted small">Invoices by billed date (created date for an Open invoice not yet billed; Draft and Void excluded). A ticket shared by two salesmen counts in full for each of them. Collected and Open are invoice-basis — total minus balance on these invoices as of today, not money received in the period.</p>
         {bySalesman.length === 0 ? (
           <p className="muted">No sales in this period yet.</p>
         ) : (
@@ -349,7 +433,7 @@ export default function Reports({ data, today, userId, onOpenInvoice, onOpenCust
           byCustomer.map((r) => [r.walkIn ? `${r.name} (Walk-in)` : r.name, r.invoiceCount, amt(r.billed), amt(r.collected), amt(r.open)])),
           byCustomer.length === 0)}
       >
-        <p className="muted small">By billed date. Click a customer for their profile, or the billed amount for the invoices. Collected and Open are on these invoices as of today.</p>
+        <p className="muted small">Invoices by billed date (created date for an Open invoice not yet billed; Draft and Void excluded). Click a customer for their profile, or the billed amount for the invoices. Collected and Open are invoice-basis — total minus balance on these invoices as of today, not money received in the period.</p>
         {byCustomer.length === 0 ? (
           <p className="muted">No sales in this period yet.</p>
         ) : (
@@ -393,7 +477,7 @@ export default function Reports({ data, today, userId, onOpenInvoice, onOpenCust
           products.map((r) => [r.description, r.partNumber, amt(r.units), amt(r.revenue)])),
           products.length === 0)}
       >
-        <p className="muted small">Line revenue (parts only, before tax and labor) on invoices billed in the period, grouped by part number when there is one.</p>
+        <p className="muted small">Line revenue (parts only, before tax and labor) on invoices in the period by billed date (created date for an Open invoice not yet billed; Draft and Void excluded), grouped by part number when there is one.</p>
         {products.length === 0 ? (
           <p className="muted">No product lines billed in this period yet.</p>
         ) : (
@@ -421,12 +505,16 @@ export default function Reports({ data, today, userId, onOpenInvoice, onOpenCust
         headerExtra={exportBtn(() => downloadCsv(`payments-by-method-${fileTag}.csv`,
           ['Method', 'Payments', 'Collected'],
           [...byMethod.rows.map((r) => [r.method, r.count, amt(r.total)]),
+           ...(byMethod.unapplied.count ? [['of which left on account (unapplied)', byMethod.unapplied.count, amt(byMethod.unapplied.total)]] : []),
+           ['GROSS COLLECTED', '', amt(byMethod.collected)],
            ...(byMethod.refunds.count ? [['Refunds', byMethod.refunds.count, amt(-byMethod.refunds.total)]] : []),
-           ['NET COLLECTED', '', amt(byMethod.net)]]),
-          byMethod.rows.length === 0 && byMethod.refunds.count === 0)}
+           ['NET COLLECTED', '', amt(byMethod.net)],
+           ...(byMethod.creditApplied.count ? [['Credit applied (not counted)', byMethod.creditApplied.count, amt(byMethod.creditApplied.total)]] : []),
+           ...(byMethod.voidPayments.count ? [['Payments on void invoices (not counted)', byMethod.voidPayments.count, amt(byMethod.voidPayments.total)]] : [])]),
+          byMethod.rows.length === 0 && byMethod.refunds.count === 0 && byMethod.creditApplied.count === 0 && byMethod.voidPayments.count === 0)}
       >
-        <p className="muted small">By payment date — reconciles with the Payments tab for the same dates. Refunds are money out and never count toward Collected. Click a method for the payments behind it.</p>
-        {byMethod.rows.length === 0 && byMethod.refunds.count === 0 ? (
+        <p className="muted small">Money actually received in the period, by the method it arrived — including anything left on account as unapplied credit. Credit applied is its own non-cash line and never counts (it was counted when the money arrived); payments on void invoices are flagged and excluded. Net collected reconciles with the Payments tab and End of Day for the same dates. Click a method for the money behind it.</p>
+        {byMethod.rows.length === 0 && byMethod.refunds.count === 0 && byMethod.creditApplied.count === 0 && byMethod.voidPayments.count === 0 ? (
           <p className="muted">No payments taken in this period yet.</p>
         ) : (
           <div className="table-scroll">
@@ -436,14 +524,39 @@ export default function Reports({ data, today, userId, onOpenInvoice, onOpenCust
                 {byMethod.rows.map((r) => (
                   <tr key={r.method}>
                     <td>
-                      <button type="button" className="metric-link" title="See the payments behind this number" onClick={() => drillPayments('payments', `method-${r.method}`, `${r.method} — $${money(r.total)} collected`, r.payments, 'Collected')}>
+                      <button type="button" className="metric-link" title="See the money behind this number" onClick={() => drillCollected('payments', `method-${r.method}`, `${r.method} — $${money(r.total)} collected`, { paymentItems: r.payments, unappliedItems: r.unapplied, refundItems: [] }, 'Collected')}>
                         {r.method}
                       </button>
+                      {r.unapplied.length > 0 && (
+                        <div className="muted small">incl. ${money(roundCents(r.unapplied.reduce((s, x) => s + x.amount, 0)))} left on account</div>
+                      )}
                     </td>
                     <td className="num">{r.count}</td>
                     <td className="num">${money(r.total)}</td>
                   </tr>
                 ))}
+                {byMethod.creditApplied.count > 0 && (
+                  <tr>
+                    <td>
+                      <button type="button" className="metric-link" title="See the credit applications behind this number" onClick={() => drillPayments('payments', 'credit-applied', `Credit applied — $${money(byMethod.creditApplied.total)} (not counted)`, byMethod.creditApplied.items, 'Credit applied (not counted)')}>
+                        Credit applied (not counted)
+                      </button>
+                    </td>
+                    <td className="num">{byMethod.creditApplied.count}</td>
+                    <td className="num">${money(byMethod.creditApplied.total)}</td>
+                  </tr>
+                )}
+                {byMethod.voidPayments.count > 0 && (
+                  <tr>
+                    <td>
+                      <button type="button" className="metric-link" title="See the void-invoice payments behind this number" onClick={() => drillPayments('payments', 'void-payments', `Payments on void invoices — $${money(byMethod.voidPayments.total)} (not counted)`, byMethod.voidPayments.items, 'Void-invoice payments (not counted)')}>
+                        Payments on void invoices (not counted)
+                      </button>
+                    </td>
+                    <td className="num">{byMethod.voidPayments.count}</td>
+                    <td className="num">${money(byMethod.voidPayments.total)}</td>
+                  </tr>
+                )}
                 {byMethod.refunds.count > 0 && (
                   <tr>
                     <td>
@@ -457,6 +570,11 @@ export default function Reports({ data, today, userId, onOpenInvoice, onOpenCust
                 )}
               </tbody>
               <tfoot>
+                <tr>
+                  <td><strong>Gross collected</strong></td>
+                  <td className="num" />
+                  <td className="num"><strong>${money(byMethod.collected)}</strong></td>
+                </tr>
                 <tr>
                   <td><strong>Net collected</strong></td>
                   <td className="num" />
@@ -478,7 +596,7 @@ export default function Reports({ data, today, userId, onOpenInvoice, onOpenCust
            ['TOTAL', amt(tax.totals.taxable), amt(tax.totals.tax), amt(tax.totals.nonTaxable), amt(tax.totals.labor), amt(tax.totals.billed)]]),
           tax.months.length === 0)}
       >
-        <p className="muted small">For the tax filing — by billed date. Taxable sales are taxable parts only; labor is never taxed. The four parts tie back to total billed. Imported QuickBooks balances carry no tax split, so they sit in non-taxable sales.</p>
+        <p className="muted small">For the tax filing — invoices by billed date, with an Open invoice not yet billed counting on its created date (Draft and Void excluded), so a not-yet-billed sale can appear before its terms clock starts. Taxable sales are taxable parts only; labor is never taxed. The four parts tie back to total billed. Imported QuickBooks balances carry no tax split, so they sit in non-taxable sales.</p>
         <div className="stat-strip">
           <div className="stat"><span className="num">${money(tax.totals.taxable)}</span><span className="label">Taxable sales</span></div>
           <div className="stat"><span className="num">${money(tax.totals.tax)}</span><span className="label">Tax collected</span></div>
@@ -527,7 +645,7 @@ export default function Reports({ data, today, userId, onOpenInvoice, onOpenCust
            ['TOTAL', profit.totals.withCost, profit.totals.totalInvoices, amt(profit.totals.sold), amt(profit.totals.cost), amt(profit.totals.profit), profit.totals.pct == null ? '' : (profit.totals.pct * 100).toFixed(1)]]),
           profit.months.length === 0)}
       >
-        <p className="muted small">By billed date, End of Day convention: Sold is pre-tax (parts + labor), Profit = Sold − Cost. Only invoices with cost entered count — cost is entered on {profit.totals.withCost} of {profit.totals.totalInvoices} invoices billed in this period, so treat the profit as covering those {profit.totals.withCost} only.</p>
+        <p className="muted small">Invoices by billed date (created date for an Open invoice not yet billed; Draft and Void excluded), End of Day convention: Sold is pre-tax (parts + labor), Profit = Sold − Cost. Only invoices with cost entered count — cost is entered on {profit.totals.withCost} of {profit.totals.totalInvoices} invoices billed in this period, so treat the profit as covering those {profit.totals.withCost} only.</p>
         <div className="stat-strip">
           <div className="stat"><span className="num">${money(profit.totals.sold)}</span><span className="label">Sold</span></div>
           <div className="stat"><span className="num">${money(profit.totals.cost)}</span><span className="label">Cost</span></div>
@@ -572,10 +690,12 @@ export default function Reports({ data, today, userId, onOpenInvoice, onOpenCust
         id="reports-vendors" userId={userId} title="Vendor spend" label="Vendor spend"
         headerExtra={exportBtn(() => downloadCsv(`vendor-spend-${fileTag}.csv`,
           ['Vendor', '1099', 'Bills', 'Billed', paidLabel, 'Open balance'],
-          vendorRows.map((r) => [r.name, r.is1099 ? 'Yes' : 'No', r.billCount, amt(r.billed), amt(r.paid), amt(r.openBalance)])),
+          [...vendorRows.map((r) => [r.name, r.is1099 ? 'Yes' : 'No', r.billCount, amt(r.billed), amt(r.paid), amt(r.openBalance)]),
+           ['TOTAL — all vendors', '', vendorTotals.billCount, amt(vendorTotals.billed), amt(vendorTotals.paidAll), amt(vendorTotals.openBalance)],
+           ...(yearKind ? [[`${paidLabel} — 1099 vendors only`, '', '', '', amt(vendorTotals.paid1099), '']] : [])]),
           vendorRows.length === 0)}
       >
-        <p className="muted small">Bills and Billed by bill date (Void excluded). {paidLabel} is by payment date — cash actually paid out, the 1099 basis. Open balance is each vendor&apos;s total open as of today. Click a vendor for their bills in the period.</p>
+        <p className="muted small">Bills and Billed by bill date (Void excluded). {paidLabel} is by payment date — cash actually paid out, the 1099 basis{yearKind ? ', and its footer total sums 1099-flagged vendors only' : ''}. Open balance is each vendor&apos;s total open as of today; a vendor whose only open bills predate the period still appears (with $0 period activity) so the Open total is everything owed. Click a vendor for their bills in the period.</p>
         {apState === 'loading' ? (
           <p className="muted">Loading payables…</p>
         ) : apState === 'not-ready' ? (
@@ -606,12 +726,21 @@ export default function Reports({ data, today, userId, onOpenInvoice, onOpenCust
               </tbody>
               <tfoot>
                 <tr>
-                  <td><strong>Total</strong></td>
-                  <td className="num"><strong>{vendorRows.reduce((s, r) => s + r.billCount, 0)}</strong></td>
-                  <td className="num"><strong>${money(roundCents(vendorRows.reduce((s, r) => s + r.billed, 0)))}</strong></td>
-                  <td className="num"><strong>${money(roundCents(vendorRows.reduce((s, r) => s + r.paid, 0)))}</strong></td>
-                  <td className="num"><strong>${money(roundCents(vendorRows.reduce((s, r) => s + r.openBalance, 0)))}</strong></td>
+                  <td><strong>Total — all vendors</strong></td>
+                  <td className="num"><strong>{vendorTotals.billCount}</strong></td>
+                  <td className="num"><strong>${money(vendorTotals.billed)}</strong></td>
+                  <td className="num"><strong>${money(vendorTotals.paidAll)}</strong></td>
+                  <td className="num"><strong>${money(vendorTotals.openBalance)}</strong></td>
                 </tr>
+                {yearKind && (
+                  <tr>
+                    <td><strong>{paidLabel} — 1099 vendors only</strong></td>
+                    <td className="num" />
+                    <td className="num" />
+                    <td className="num"><strong>${money(vendorTotals.paid1099)}</strong></td>
+                    <td className="num" />
+                  </tr>
+                )}
               </tfoot>
             </table>
           </div>

@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { store, stableActionKey, clearActionKey } from '../lib/store.js'
 import { fmtDate, money, roundCents, ticketCustomerName, salespersonNamesOf } from '../lib/tickets.js'
-import { invoiceSaleFigures, profitFor, collectRowsForDate, cashCollectedOn, findInvoiceByNumber, billedOnDate, soldSummary, collectedTotals, dayHistory, calendarCells, closeLine } from '../lib/endOfDay.js'
+import { invoiceSaleFigures, profitFor, collectRowsForDate, findInvoiceByNumber, billedOnDate, soldSummary, collectedTotals, dayHistory, calendarCells, closeLine } from '../lib/endOfDay.js'
+import { collectedSummary, isCreditMethod, isVoidInvoicePayment } from '../lib/collected.js'
 import CollapsibleCard from './CollapsibleCard.jsx'
 
 // End of day (Nov 25) — Bill's spreadsheet, in the app. Two parts:
@@ -103,6 +104,8 @@ export default function EndOfDay({ data, today, isAdmin, userId, onReload, onOpe
   const [costVersionOverrides, setCostVersionOverrides] = useState({})
   const costKeyRef = useRef(null) // batch 3 idempotency
   const [payments, setPayments] = useState([])
+  const [credits, setCredits] = useState([])
+  const [refunds, setRefunds] = useState([])
   const [payLoading, setPayLoading] = useState(true)
   const [payError, setPayError] = useState('')
   const [addText, setAddText] = useState('')
@@ -122,11 +125,23 @@ export default function EndOfDay({ data, today, isAdmin, userId, onReload, onOpe
   useEffect(() => {
     let alive = true
     setPayLoading(true)
-    store.listAllPayments()
-      .then((rows) => { if (alive) { setPayments(rows || []); setPayLoading(false) } })
+    // Credits/refunds feed only the Admin cash line (bug hunt C-9) —
+    // load them for Admins only; Sales fill out the rows without them.
+    Promise.all([
+      store.listAllPayments(),
+      isAdmin ? store.listAllCredits().catch(() => []) : Promise.resolve([]),
+      isAdmin ? store.listCreditRefunds().catch(() => []) : Promise.resolve([]),
+    ])
+      .then(([rows, creds, refs]) => {
+        if (!alive) return
+        setPayments(rows || [])
+        setCredits(creds || [])
+        setRefunds(refs || [])
+        setPayLoading(false)
+      })
       .catch((err) => { if (alive) { setPayError(err.message || 'Could not load payments.'); setPayLoading(false) } })
     return () => { alive = false }
-  }, [])
+  }, [isAdmin])
 
   // Once per mount: close out any past day left open — that is the
   // "end of the day comes" part: a day closes itself the next time the
@@ -179,29 +194,54 @@ export default function EndOfDay({ data, today, isAdmin, userId, onReload, onOpe
     ? costOverrides[inv.id]
     : (inv.cost_of_goods ?? null))
 
-  // One row per invoice with money collected on the date, plus any invoice
-  // pulled in by number. An invoice paid twice in one day is one row.
+  // One row per invoice with money COLLECTED on the date (bug hunt
+  // C-9: real-method payments on non-Void invoices — a credit
+  // application alone gets no auto row), plus any invoice pulled in
+  // by number. An invoice paid twice in one day is one row.
   const rows = useMemo(() => {
-    const collected = collectRowsForDate(payments, date)
+    const collected = collectRowsForDate(payments, date, data.invoices || [])
     const autoIds = new Set(collected.map((c) => c.invoiceId))
     const byId = new Map()
-    for (const c of collected) byId.set(c.invoiceId, c.collected)
-    for (const id of addedIds) if (!byId.has(id)) byId.set(id, 0)
+    for (const c of collected) byId.set(c.invoiceId, c)
+    // Credit applied that day, per invoice — marked on the row (or on
+    // a manually added row) but never counted as collected.
+    const creditByInvoice = new Map()
+    for (const p of payments) {
+      if (String(p.payment_date || '').slice(0, 10) !== date) continue
+      if (!isCreditMethod(p.method) || isVoidInvoicePayment(p, data.invoices || [])) continue
+      creditByInvoice.set(p.invoice_id, roundCents((creditByInvoice.get(p.invoice_id) || 0) + (Number(p.amount) || 0)))
+    }
+    for (const id of addedIds) {
+      if (!byId.has(id)) byId.set(id, { invoiceId: id, collected: 0, creditApplied: 0 })
+    }
     const out = []
-    for (const [id, collectedAmt] of byId) {
+    for (const [id, entry] of byId) {
       const inv = invoiceById.get(id)
       if (!inv) continue
       const figs = invoiceSaleFigures(inv, linesByInvoice.get(id), data.settings?.tax_rate)
       const cost = costOf(inv)
-      out.push({ inv, ...figs, collected: collectedAmt, cost, ...profitFor(figs.sale, cost), added: !autoIds.has(id) })
+      out.push({
+        inv, ...figs,
+        collected: entry.collected,
+        creditApplied: creditByInvoice.get(id) || 0,
+        cost, ...profitFor(figs.sale, cost),
+        added: !autoIds.has(id),
+      })
     }
     out.sort((a, b) => String(a.inv.number).localeCompare(String(b.inv.number)))
     return out
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [payments, date, addedIds, invoiceById, linesByInvoice, data.settings, costOverrides])
+  }, [payments, date, addedIds, invoiceById, linesByInvoice, data.invoices, data.settings, costOverrides])
 
   const totals = useMemo(() => collectedTotals(rows), [rows])
-  const cash = useMemo(() => cashCollectedOn(payments, date), [payments, date])
+  // Net cash collected (C-9): the shared rule for this date — ties to
+  // the Payments tab and Reports. Breakdown rides along for the
+  // Admin line under the totals.
+  const cashSummary = useMemo(() => collectedSummary({
+    payments, credits, refunds, invoices: data.invoices || [],
+    bounds: { start: date, end: date },
+  }), [payments, credits, refunds, data.invoices, date])
+  const cash = cashSummary.netCollected
   const sold = useMemo(() => {
     const billed = billedOnDate(data.invoices || [], date)
     return soldSummary(billed.map((inv) => {
@@ -213,9 +253,9 @@ export default function EndOfDay({ data, today, isAdmin, userId, onReload, onOpe
 
   // Past days: every date with anything collected or billed, newest
   // first — pick one to load that day's sheet above.
-  const history = useMemo(() => dayHistory(payments, data.invoices || [], linesByInvoice, data.settings?.tax_rate, costOf),
+  const history = useMemo(() => dayHistory(payments, data.invoices || [], linesByInvoice, data.settings?.tax_rate, costOf, { credits, refunds }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [payments, data.invoices, linesByInvoice, data.settings, costOverrides])
+    [payments, credits, refunds, data.invoices, linesByInvoice, data.settings, costOverrides])
 
   const activeDates = useMemo(() => new Set(history.map((d) => d.date)), [history])
   const closedDates = useMemo(() => new Set((closes || []).map((c) => c.day)), [closes])
@@ -369,7 +409,7 @@ export default function EndOfDay({ data, today, isAdmin, userId, onReload, onOpe
         </button>
       </span>
     )}>
-      <p className="muted small">One row per invoice with money collected on this date. Sale, Labor, Tax and the rep fill in from the invoice — type in the Cost of the goods and Profit $ and % work themselves out. Cost is saved per invoice and never shows on the invoice itself.</p>
+      <p className="muted small">One row per invoice with money collected on this date — real payments only; applying credit doesn&apos;t count again (it was counted when the money arrived), so a credit-only invoice can be added by number below to enter its cost. Sale, Labor, Tax and the rep fill in from the invoice — type in the Cost of the goods and Profit $ and % work themselves out. Cost is saved per invoice and never shows on the invoice itself.</p>
       {closeRec && <p className="muted small">{closeLine(closeRec, data.profiles)}</p>}
       {closeMsg && <p className="muted small">{closeMsg}</p>}
       {eodNotReady && <p className="muted small">Added invoices aren&apos;t saving to the day yet — the update is still deploying, so they&apos;ll come off the sheet if you refresh.</p>}
@@ -388,7 +428,15 @@ export default function EndOfDay({ data, today, isAdmin, userId, onReload, onOpe
         <p className="muted small">Cost missing on {totals.missingCost} row{totals.missingCost === 1 ? '' : 's'} — those rows aren&apos;t in the totals yet.</p>
       )}
       {isAdmin && (
-        <p className="muted small">Cash collected {fmtDate(date)}: ${money(cash)}</p>
+        <p className="muted small">
+          Net cash collected {fmtDate(date)}: ${money(cash)}
+          {' '}(gross ${money(cashSummary.grossCollected)}
+          {cashSummary.unappliedTotal > 0 && <>, incl. ${money(cashSummary.unappliedTotal)} left on account</>}
+          {cashSummary.refundsTotal > 0 && <>, minus ${money(cashSummary.refundsTotal)} refunds out</>}
+          {cashSummary.creditAppliedTotal > 0 && <>; ${money(cashSummary.creditAppliedTotal)} credit applied not counted</>}
+          {cashSummary.voidTotal > 0 && <>; ${money(cashSummary.voidTotal)} on void invoices not counted</>}
+          ) — ties to the Payments tab and Reports for this date.
+        </p>
       )}
       {payLoading ? (
         <p className="muted">Loading payments…</p>
@@ -408,7 +456,10 @@ export default function EndOfDay({ data, today, isAdmin, userId, onReload, onOpe
                   <td className="num">${money(r.sale)}</td>
                   <td className="num">${money(r.labor)}</td>
                   <td className="num">${money(r.tax)}</td>
-                  <td className="num">${money(r.collected)}</td>
+                  <td className="num">
+                    ${money(r.collected)}
+                    {r.creditApplied > 0 && <div className="muted small">+ ${money(r.creditApplied)} credit applied (not counted)</div>}
+                  </td>
                   <td className="num"><CostInput value={r.cost} onSave={(cost) => saveCost(r.inv, cost)} /></td>
                   <td className="num">{r.profit == null ? '—' : `$${money(r.profit)}`}</td>
                   <td className="num">{r.pct == null ? '—' : `${(r.pct * 100).toFixed(1)}%`}</td>

@@ -521,11 +521,20 @@ create table if not exists public.customer_credits (
   note text,
   refunded_amount numeric(12,2) not null default 0,
   voided boolean not null default false,
+  -- Bug hunt batch 4 (migration 032): an unapplied remainder knows
+  -- which split check it came from and when/how the money arrived,
+  -- so collected-money surfaces count it on the right day and the
+  -- split marker names the full check. Credit memos leave these null.
+  payment_group_id uuid,
+  payment_date date,
+  method text,
   created_by uuid,
   created_at timestamptz not null default now()
 );
 create index if not exists customer_credits_customer_idx
   on public.customer_credits (customer_id, created_at);
+create index if not exists customer_credits_group_idx
+  on public.customer_credits (payment_group_id);
 
 create table if not exists public.credit_refunds (
   id uuid primary key default gen_random_uuid(),
@@ -1250,6 +1259,9 @@ begin
      or old.note is distinct from new.note
      or old.refunded_amount is distinct from new.refunded_amount
      or old.voided is distinct from new.voided
+     or old.payment_group_id is distinct from new.payment_group_id
+     or old.payment_date is distinct from new.payment_date
+     or old.method is distinct from new.method
      or old.created_by is distinct from new.created_by
      or old.created_at is distinct from new.created_at then
     raise exception 'Only an Admin can change a customer credit; applying credit only spends it';
@@ -2646,12 +2658,20 @@ begin
     v_payments := v_payments || to_jsonb(v_payment);
   end loop;
   if v_remainder > 0 then
+    -- Bug hunt batch 4 (H-24/C-9): the remainder credit carries the
+    -- split group id plus the date/method the money was received, so
+    -- the full check can be named and the remainder counts as
+    -- collected on the right day under the right method.
     insert into public.customer_credits
-      (customer_id, amount, source, reference, note, created_by)
+      (customer_id, amount, source, reference, note,
+       payment_group_id, payment_date, method, created_by)
     values
       (p_customer_id, v_remainder, 'unapplied',
        nullif(btrim(coalesce(p_reference, '')), ''),
        nullif(btrim(coalesce(p_note, '')), ''),
+       v_group,
+       coalesce(p_payment_date, current_date),
+       coalesce(nullif(p_method, ''), 'Cash'),
        auth.uid())
     returning * into v_credit;
   end if;

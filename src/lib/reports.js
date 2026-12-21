@@ -5,21 +5,28 @@
 //
 // Conventions (accounting-grade, stated on each report in the UI):
 // - Sales / tax / profit reports run on the BILLED date (issue_date,
-//   falling back to the created date — same ticketDate the dashboard
-//   metrics use) and exclude Draft + Void invoices. An Open (Issued)
-//   invoice not yet billed still counts as a sale on its created date,
-//   matching AdminMetrics.
-// - Collections run on the PAYMENT date, so the Collected figures
-//   reconcile with the Payments tab for the same dates. (The dashboard
-//   "Collected" tile is invoice-basis — total minus balance on invoices
-//   in the period — and is deliberately unchanged.)
+//   falling back to the created date for an Open invoice not yet
+//   billed — same ticketDate the dashboard metrics use) and exclude
+//   Draft + Void invoices. An Open (Issued) invoice not yet billed
+//   still counts as a sale on its created date, matching
+//   AdminMetrics. The UI says this out loud (bug hunt M-24).
+// - Collections use the ONE collected rule (src/lib/collected.js,
+//   bug hunt C-9): money actually received in the period — real-method
+//   payments (never Credit applications, never Void-invoice payments)
+//   plus unapplied remainders received, minus refunds. Net collected
+//   here ties to the Payments tab and End of Day for the same dates.
+//   (The dashboard "Collected" tile is invoice-basis — total minus
+//   balance on invoices in the period — deliberately unchanged, and
+//   now labeled as such.)
 // - Sales by salesman/customer keep the dashboard convention: Collected
 //   and Open are invoice-basis (total − balance), and a ticket shared
 //   by two salesmen counts in full for each of them.
 // - Vendor Paid is cash-basis by payment date — the 1099 number, same
 //   as vendorPaidInYear in ap.js (payments on Void bills still count:
 //   the money went out either way). Vendor Billed/Open run on bill
-//   date; Open balance is the vendor's total open as of today.
+//   date; Open balance is the vendor's total open as of today, and
+//   vendors whose only open bills predate the period still appear so
+//   the Open footer is the whole AP open (bug hunt H-20).
 import {
   addDays,
   isWalkInTicket,
@@ -32,6 +39,7 @@ import {
 import { ticketDate } from './adminMetrics.js'
 import { isOpenBill } from './ap.js'
 import { invoiceSaleFigures } from './endOfDay.js'
+import { collectedSummary } from './collected.js'
 
 // --- Periods ---------------------------------------------------------------
 // Wider set than the dashboard's METRIC_PERIODS (reports need last
@@ -169,36 +177,50 @@ export function invoicesForMonth(invoices, key) {
 }
 
 // --- Sales summary -------------------------------------------------------------
-// KPIs + month rows. Billed/Tax/count are invoice-basis (billed date);
-// Collected is payment-date basis so it ties to Payments by method and
-// the Payments tab.
-export function salesSummary(invoices, payments, bounds, today) {
+// KPIs + month rows. Billed/Tax/count are invoice-basis (billed date,
+// created date for unbilled Open); Collected is NET collected under
+// the shared rule (collected.js) so it ties to Payments by method,
+// the Payments tab, and End of Day for the same dates.
+export function salesSummary(invoices, payments, bounds, today, { credits = [], refunds = [] } = {}) {
   const billed = billedInvoices(invoices, bounds)
-  const pays = (payments || []).filter((p) => inBounds(p.payment_date, bounds))
+  const collected = collectedSummary({ payments, credits, refunds, invoices, bounds })
   const billedTotal = sumAmount(billed, (i) => i.total)
   const kpis = {
     billed: billedTotal,
-    collected: sumAmount(pays, (p) => p.amount),
+    collected: collected.netCollected,
+    grossCollected: collected.grossCollected,
+    refunds: collected.refundsTotal,
     tax: sumAmount(billed, (i) => i.tax_total),
     avg: billed.length ? roundCents(billedTotal / billed.length) : 0,
     count: billed.length,
   }
   const activity = [
     ...billed.map((i) => monthKeyOf(ticketDate(i))),
-    ...pays.map((p) => monthKeyOf(p.payment_date)),
+    ...collected.paymentItems.map((p) => monthKeyOf(p.payment_date)),
+    ...collected.unappliedItems.map((x) => monthKeyOf(x.date)),
+    ...collected.refundItems.map((r) => monthKeyOf(r.refund_date)),
   ]
   const months = reportMonthKeys(bounds, today, activity).map((key) => {
     const invs = invoicesForMonth(billed, key)
+    const monthStart = `${key}-01`
+    const monthEnd = monthEndFromKey(key)
+    const monthCollected = collectedSummary({
+      payments, credits, refunds, invoices,
+      bounds: {
+        start: bounds?.start && bounds.start > monthStart ? bounds.start : monthStart,
+        end: bounds?.end && bounds.end < monthEnd ? bounds.end : monthEnd,
+      },
+    })
     return {
       key,
       label: monthLabel(key),
       count: invs.length,
       billed: sumAmount(invs, (i) => i.total),
-      collected: sumAmount(pays.filter((p) => monthKeyOf(p.payment_date) === key), (p) => p.amount),
+      collected: monthCollected.netCollected,
       tax: sumAmount(invs, (i) => i.tax_total),
     }
   })
-  return { kpis, months, invoices: billed, payments: pays }
+  return { kpis, months, invoices: billed, payments: collected.paymentItems, collected }
 }
 
 // --- Sales by salesman ---------------------------------------------------------
@@ -285,6 +307,13 @@ export function topProducts(invoices, invoiceLines, limit = 25) {
 }
 
 // --- Payments by method --------------------------------------------------------------
+// Built on the shared collected rule (collected.js, bug hunt C-9):
+// real methods only (Cash/Check/Card/Other), unapplied remainders
+// counted under the method they were received by, Credit applications
+// as their own NON-cash line (never in Collected), Void-invoice
+// payments flagged as excluded, refunds their own negative line.
+// Gross = methods total; Net = Gross − Refunds, tying to the Payments
+// tab and End of Day for the same dates.
 export const PAYMENT_METHODS = ['Cash', 'Check', 'Card', 'Credit', 'Other']
 
 export function normalizeMethod(method) {
@@ -292,25 +321,17 @@ export function normalizeMethod(method) {
   return PAYMENT_METHODS.find((x) => x.toLowerCase() === m) || 'Other'
 }
 
-// Collected reconciles with the Payments tab filtered to the same
-// dates: every invoice payment counts (even on a later-voided invoice —
-// the money was taken), refunds are their own negative line, never in
-// Collected. Net = Collected − Refunds.
-export function paymentsByMethod(payments, refunds, bounds) {
-  const pays = (payments || []).filter((p) => inBounds(p.payment_date, bounds))
-  const refs = (refunds || []).filter((r) => inBounds(r.refund_date, bounds))
-  const rows = PAYMENT_METHODS.map((method) => {
-    const mine = pays.filter((p) => normalizeMethod(p.method) === method)
-    return { method, count: mine.length, total: sumAmount(mine, (p) => p.amount), payments: mine }
-  }).filter((r) => r.count > 0)
-  const collected = sumAmount(pays, (p) => p.amount)
-  const refundTotal = sumAmount(refs, (r) => r.amount)
+export function paymentsByMethod(payments, refunds, bounds, { credits = [], invoices = [] } = {}) {
+  const c = collectedSummary({ payments, credits, refunds, invoices, bounds })
   return {
-    rows,
-    refunds: { count: refs.length, total: refundTotal, items: refs },
-    collected,
-    net: roundCents(collected - refundTotal),
-    payments: pays,
+    rows: c.byMethod,
+    unapplied: { count: c.unappliedItems.length, total: c.unappliedTotal, items: c.unappliedItems },
+    creditApplied: { count: c.creditAppliedItems.length, total: c.creditAppliedTotal, items: c.creditAppliedItems },
+    voidPayments: { count: c.voidItems.length, total: c.voidTotal, items: c.voidItems },
+    refunds: { count: c.refundItems.length, total: c.refundsTotal, items: c.refundItems },
+    collected: c.grossCollected,
+    net: c.netCollected,
+    payments: c.paymentItems,
   }
 }
 
@@ -451,10 +472,29 @@ export function vendorSpend(vendors, bills, billPayments, bounds) {
     const row = rowFor(bill.vendor_id)
     row.paid = roundCents(row.paid + Number(p.amount || 0))
   }
+  // Open balance is total open as of today — and a vendor whose only
+  // open bills predate the period still gets a row (bug hunt H-20),
+  // or the Open footer understates what the shop owes. Their period
+  // Bills/Billed/Paid are $0; the row exists for the open balance.
   for (const bill of bills || []) {
-    if (!isOpenBill(bill) || !byVendor.has(bill.vendor_id)) continue
-    const row = byVendor.get(bill.vendor_id)
+    if (!isOpenBill(bill)) continue
+    const row = rowFor(bill.vendor_id)
     row.openBalance = roundCents(row.openBalance + Number(bill.balance_due ?? bill.amount ?? 0))
   }
-  return [...byVendor.values()].sort((a, b) => b.billed - a.billed || b.paid - a.paid)
+  return [...byVendor.values()].sort((a, b) => b.billed - a.billed || b.paid - a.paid || b.openBalance - a.openBalance)
+}
+
+// Footer math for vendor spend (bug hunt H-20): the 1099 paid total
+// sums ONLY 1099-flagged vendors — summing everyone under a 1099
+// label overstates the tax number. Open sums every row, which now
+// includes old-bill-only vendors, so it is the whole AP open.
+export function vendorSpendTotals(rows) {
+  const list = rows || []
+  return {
+    billCount: list.reduce((s, r) => s + (r.billCount || 0), 0),
+    billed: sumAmount(list, (r) => r.billed),
+    paidAll: sumAmount(list, (r) => r.paid),
+    paid1099: sumAmount(list.filter((r) => r.is1099), (r) => r.paid),
+    openBalance: sumAmount(list, (r) => r.openBalance),
+  }
 }

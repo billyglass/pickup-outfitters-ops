@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import { store } from '../lib/store.js'
 import { fmtDate, money, roundCents, filterPayments, ticketCustomerName, todayStr } from '../lib/tickets.js'
-import { paymentGroupTotals } from '../lib/arExtras.js'
+import { collectedSummary, groupNeedsMarker, isCreditMethod, isUnappliedRemainder, paymentGroupTotals, unappliedReceived } from '../lib/collected.js'
 import { downloadCsv } from '../lib/csv.js'
 import CollapsibleCard from './CollapsibleCard.jsx'
 
@@ -16,17 +16,25 @@ import CollapsibleCard from './CollapsibleCard.jsx'
 // dollars anywhere else either).
 //
 // AR extras (Dec 21): credit refunds merge into the same list, clearly
-// marked Refund (money out) — they are NEVER counted in "Collected in
-// this view"; refunds get their own total line so reconciliation stays
-// clean. Rows from a split payment (one check across invoices) carry a
-// "split payment — part of $X" marker with the full check total, so
-// one check can be matched to its rows. CSV export respects the
-// filters; refund amounts export negative so a spreadsheet sum nets.
+// marked Refund (money out). Split-payment rows carry a marker naming
+// the full check.
+//
+// Bug hunt batch 4 (C-9/H-24): "Collected" follows the ONE shared
+// rule (src/lib/collected.js) — money actually received in the view:
+// real-method payments (never Credit applications, never payments on
+// Void invoices — both flagged in the list, neither counted) plus
+// unapplied remainders received (shown as "On account" rows), minus
+// refunds. The header number is NET collected and ties to End of Day
+// and Reports for the same dates. The split marker names the full
+// check including any remainder left on account. CSV export respects
+// the filters and carries Type + Counts-as-collected + split-check
+// total columns so a spreadsheet can reconcile the same way.
 const METHODS = ['Cash', 'Check', 'Card', 'Credit', 'Other']
 
 export default function Payments({ data, userId, onOpenInvoice }) {
   const [payments, setPayments] = useState([])
   const [refunds, setRefunds] = useState([])
+  const [credits, setCredits] = useState([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [from, setFrom] = useState('')
@@ -38,14 +46,16 @@ export default function Payments({ data, userId, onOpenInvoice }) {
     setLoading(true)
     setError('')
     try {
-      const [pays, refs] = await Promise.all([
+      const [pays, refs, creds] = await Promise.all([
         store.listAllPayments(),
         // Fails soft to empty pre-migration (028) — the tab then works
         // exactly as before, payments only.
         store.listCreditRefunds(),
+        store.listAllCredits(),
       ])
       setPayments(pays)
       setRefunds(refs)
+      setCredits(creds)
     } catch (err) {
       setError(err.message || 'Could not load payments.')
     } finally {
@@ -55,14 +65,35 @@ export default function Payments({ data, userId, onOpenInvoice }) {
 
   useEffect(() => { load() }, []) // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Refunds normalized to the payment row shape (payment_date /
-  // created_by) so the one filter + sort handles both; kind keeps
-  // money-in and money-out apart everywhere below.
+  // Refunds and unapplied remainders normalized to the payment row
+  // shape (payment_date / created_by) so the one filter + sort handles
+  // all three; kind keeps money-in, money-on-account, and money-out
+  // apart everywhere below. Credit memos never appear — they were
+  // never received money.
   const rows = useMemo(() => [
     ...payments.map((p) => ({ ...p, kind: 'payment' })),
+    ...credits.filter(isUnappliedRemainder).map((c) => {
+      const received = unappliedReceived(c, payments)
+      return {
+        id: `unapplied-${c.id}`,
+        kind: 'unapplied',
+        credit: c,
+        invoice_id: null,
+        customer_id: c.customer_id || null,
+        amount: c.amount,
+        payment_date: received.date,
+        method: received.method,
+        reference: c.reference,
+        note: c.note,
+        payment_group_id: c.payment_group_id || null,
+        created_by: c.created_by,
+        created_at: c.created_at,
+      }
+    }),
     ...refunds.map((r) => ({
       id: `refund-${r.id}`,
       kind: 'refund',
+      refund: r,
       invoice_id: null,
       customer_id: r.customer_id || null,
       amount: r.amount,
@@ -73,24 +104,34 @@ export default function Payments({ data, userId, onOpenInvoice }) {
       created_by: r.recorded_by,
       created_at: r.created_at,
     })),
-  ], [payments, refunds])
+  ], [payments, credits, refunds])
 
   const filtered = useMemo(
     () => filterPayments(rows, { from, to, method, recordedBy }),
     [rows, from, to, method, recordedBy]
   )
-  // Collected counts payments only — a refund is money out and must
-  // never inflate what was collected. Refunds total on their own line.
-  const collected = roundCents(filtered.filter((p) => p.kind === 'payment').reduce((s, p) => s + (Number(p.amount) || 0), 0))
-  const refunded = roundCents(filtered.filter((p) => p.kind === 'refund').reduce((s, p) => s + (Number(p.amount) || 0), 0))
-  // Split-payment group totals come from ALL payments, not the filtered
-  // view — the marker names the full check even when a filter hides
-  // some of its rows.
-  const groups = useMemo(() => paymentGroupTotals(payments), [payments])
   const invoiceById = useMemo(() => new Map((data.invoices || []).map((i) => [i.id, i])), [data.invoices])
+  // Net collected in this view, under the shared rule (C-9) applied
+  // to exactly the filtered rows: real-method payments on non-Void
+  // invoices + unapplied remainders − refunds. Credit applications
+  // and Void-invoice payments are totaled separately for the
+  // breakdown line — flagged, never counted.
+  const summary = useMemo(() => collectedSummary({
+    payments: filtered.filter((p) => p.kind === 'payment'),
+    credits: filtered.filter((p) => p.kind === 'unapplied').map((p) => ({
+      ...p.credit, payment_date: p.payment_date, method: p.method,
+    })),
+    refunds: filtered.filter((p) => p.kind === 'refund').map((p) => p.refund),
+    invoices: invoiceById,
+    bounds: { start: null, end: null },
+  }), [filtered, invoiceById])
+  // Split-payment group totals come from ALL payments + remainder
+  // credits, not the filtered view — the marker names the full check
+  // even when a filter hides some of its rows (H-24).
+  const groups = useMemo(() => paymentGroupTotals(payments, credits), [payments, credits])
   const profileName = (id) => (data.profiles || []).find((p) => p.id === id)?.name || '—'
   const customerName = (row) => {
-    if (row.kind === 'refund') {
+    if (row.kind !== 'payment') {
       return (data.customers || []).find((c) => c.id === row.customer_id)?.company || '—'
     }
     const inv = invoiceById.get(row.invoice_id)
@@ -101,12 +142,27 @@ export default function Payments({ data, userId, onOpenInvoice }) {
 
   function exportCsv() {
     // QuickBooks-labeled columns, plain 1234.56 amounts, current
-    // filters. Refunds export negative with Type=Refund so the column
-    // sums to net collected in a spreadsheet.
-    const headers = ['Date', 'Invoice', 'Customer', 'Amount', 'Method', 'Reference', 'Recorded by', 'Type']
+    // filters. Type + Counts as collected carry the shared rule into
+    // the spreadsheet (C-9): summing Amount over Counts=Yes rows
+    // (refunds negative) gives net collected. Split check total is
+    // the full check a split row belongs to, remainder included
+    // (H-24) — blank for non-split rows.
+    const headers = ['Date', 'Invoice', 'Customer', 'Amount', 'Method', 'Reference', 'Recorded by', 'Type', 'Counts as collected', 'Split check total']
     const csvRows = filtered.map((p) => {
       const inv = p.kind === 'payment' ? invoiceById.get(p.invoice_id) : null
       const amount = roundCents(Number(p.amount) || 0)
+      const group = p.payment_group_id ? groups.get(p.payment_group_id) : null
+      const type = p.kind === 'refund'
+        ? 'Refund'
+        : p.kind === 'unapplied'
+          ? 'Unapplied credit'
+          : inv?.status === 'Void'
+            ? 'Payment (void invoice)'
+            : isCreditMethod(p.method)
+              ? 'Credit applied'
+              : 'Payment'
+      const counts = p.kind === 'refund' || p.kind === 'unapplied'
+        || (p.kind === 'payment' && inv?.status !== 'Void' && !isCreditMethod(p.method))
       return [
         p.payment_date ? fmtDate(p.payment_date) : '',
         inv ? inv.number : '',
@@ -115,15 +171,26 @@ export default function Payments({ data, userId, onOpenInvoice }) {
         p.method || '',
         p.reference || '',
         profileName(p.created_by),
-        p.kind === 'refund' ? 'Refund' : 'Payment',
+        type,
+        counts ? 'Yes' : 'No',
+        group && groupNeedsMarker(group) ? group.total.toFixed(2) : '',
       ]
     })
     downloadCsv(`payments-${todayStr()}.csv`, headers, csvRows)
   }
 
+  const breakdown = [
+    `Gross collected $${money(summary.grossCollected)}`,
+    summary.unappliedTotal > 0 ? `incl. $${money(summary.unappliedTotal)} left on account` : null,
+    summary.refundsTotal > 0 ? `refunds $${money(summary.refundsTotal)} out` : null,
+    summary.creditAppliedTotal > 0 ? `credit applied $${money(summary.creditAppliedTotal)} (not counted — counted when received)` : null,
+    summary.voidTotal > 0 ? `payments on void invoices $${money(summary.voidTotal)} (not counted)` : null,
+  ].filter(Boolean).join(' · ')
+
   return (
-    <CollapsibleCard id="payments-list" userId={userId} title={<>Payments — {filtered.length}{filtered.length !== rows.length ? ` of ${rows.length}` : ''} · Collected in this view: ${money(collected)}{refunded > 0 ? <> · Refunds in this view: ${money(refunded)} (money out)</> : ''}</>} label="Payments list">
-      <p className="muted small">Every payment taken, newest first — for reconciling against QuickBooks. Payments are recorded on the invoice itself, or with Receive payment on the customer profile; this list just shows them all in one place. Credit refunds show here too, marked Refund — they never count toward Collected. Click an invoice number to open that invoice.</p>
+    <CollapsibleCard id="payments-list" userId={userId} title={<>Payments — {filtered.length}{filtered.length !== rows.length ? ` of ${rows.length}` : ''} · Net collected in this view: ${money(summary.netCollected)}</>} label="Payments list">
+      <p className="muted small">Every payment taken, newest first — for reconciling against QuickBooks. Payments are recorded on the invoice itself, or with Receive payment on the customer profile; this list just shows them all in one place. Net collected is money actually received in this view: real payments plus anything left on account, minus refunds. Credit applied and payments on void invoices show here flagged and never count. Click an invoice number to open that invoice.</p>
+      <p className="muted small">{breakdown}</p>
       {error && <div className="error">{error}</div>}
       <div className="row filters" style={{ marginTop: 12 }}>
         <input type="date" value={from} onChange={(e) => setFrom(e.target.value)} aria-label="From date" />
@@ -153,17 +220,29 @@ export default function Payments({ data, userId, onOpenInvoice }) {
               {filtered.map((p) => {
                 const inv = p.kind === 'payment' ? invoiceById.get(p.invoice_id) : null
                 const group = p.payment_group_id ? groups.get(p.payment_group_id) : null
+                const isVoid = inv?.status === 'Void'
                 return (
                   <tr key={p.id}>
                     <td className="nowrap">{fmtDate(p.payment_date)}</td>
                     <td className="nowrap">
                       {p.kind === 'refund' ? (
                         <span className="pill">Refund</span>
+                      ) : p.kind === 'unapplied' ? (
+                        <span className="pill">On account</span>
                       ) : inv ? (
                         <button type="button" onClick={() => onOpenInvoice && onOpenInvoice(inv)} style={{ background: 'none', border: 0, padding: 0, color: 'var(--orange-dark)', textDecoration: 'underline', font: 'inherit', fontWeight: 700, cursor: 'pointer' }}>{inv.number}</button>
                       ) : '—'}
-                      {group && group.count > 1 && (
-                        <div className="muted small">split payment — part of ${money(group.total)} {String(p.method || '').toLowerCase() === 'check' ? 'check' : 'payment'}</div>
+                      {groupNeedsMarker(group) && (
+                        <div className="muted small">split payment — part of ${money(group.total)} {String(p.method || '').toLowerCase() === 'check' ? 'check' : 'payment'}{group.hasRemainder ? ` (incl. $${money(group.remainder)} on account)` : ''}</div>
+                      )}
+                      {isVoid && (
+                        <div className="muted small">void invoice — not counted as collected</div>
+                      )}
+                      {p.kind === 'payment' && !isVoid && isCreditMethod(p.method) && (
+                        <div className="muted small">credit applied — not counted (counted when received)</div>
+                      )}
+                      {p.kind === 'unapplied' && (
+                        <div className="muted small">unapplied remainder — counts as collected</div>
                       )}
                     </td>
                     <td>{customerName(p)}</td>
