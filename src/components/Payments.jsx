@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import { store } from '../lib/store.js'
 import { fmtDate, money, roundCents, filterPayments, ticketCustomerName, todayStr } from '../lib/tickets.js'
-import { collectedSummary, groupNeedsMarker, isCreditMethod, isUnappliedRemainder, paymentGroupTotals, unappliedReceived } from '../lib/collected.js'
+import { collectedSummary, groupNeedsMarker, isCreditMethod, isPriorImportPayment, isUnappliedRemainder, paymentGroupTotals, unappliedReceived } from '../lib/collected.js'
 import { downloadCsv } from '../lib/csv.js'
 import CollapsibleCard from './CollapsibleCard.jsx'
 
@@ -158,11 +158,13 @@ export default function Payments({ data, userId, onOpenInvoice }) {
           ? 'Unapplied credit'
           : inv?.status === 'Void'
             ? 'Payment (void invoice)'
-            : isCreditMethod(p.method)
-              ? 'Credit applied'
-              : 'Payment'
+            : isPriorImportPayment(p)
+              ? 'Prior payment (QuickBooks)'
+              : isCreditMethod(p.method)
+                ? 'Credit applied'
+                : 'Payment'
       const counts = p.kind === 'refund' || p.kind === 'unapplied'
-        || (p.kind === 'payment' && inv?.status !== 'Void' && !isCreditMethod(p.method))
+        || (p.kind === 'payment' && inv?.status !== 'Void' && !isCreditMethod(p.method) && !isPriorImportPayment(p))
       return [
         p.payment_date ? fmtDate(p.payment_date) : '',
         inv ? inv.number : '',
@@ -184,6 +186,7 @@ export default function Payments({ data, userId, onOpenInvoice }) {
     summary.unappliedTotal > 0 ? `incl. $${money(summary.unappliedTotal)} left on account` : null,
     summary.refundsTotal > 0 ? `refunds $${money(summary.refundsTotal)} out` : null,
     summary.creditAppliedTotal > 0 ? `credit applied $${money(summary.creditAppliedTotal)} (not counted — counted when received)` : null,
+    summary.priorImportTotal > 0 ? `prior payments in QuickBooks $${money(summary.priorImportTotal)} (not counted — collected before this app)` : null,
     summary.voidTotal > 0 ? `payments on void invoices $${money(summary.voidTotal)} (not counted)` : null,
   ].filter(Boolean).join(' · ')
 
@@ -240,6 +243,9 @@ export default function Payments({ data, userId, onOpenInvoice }) {
                       )}
                       {p.kind === 'payment' && !isVoid && isCreditMethod(p.method) && (
                         <div className="muted small">credit applied — not counted (counted when received)</div>
+                      )}
+                      {p.kind === 'payment' && !isVoid && isPriorImportPayment(p) && (
+                        <div className="muted small">prior payment — collected in QuickBooks, not counted</div>
                       )}
                       {p.kind === 'unapplied' && (
                         <div className="muted small">unapplied remainder — counts as collected</div>

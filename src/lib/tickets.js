@@ -52,7 +52,9 @@ export function money(n) {
 // totals flow after the last line, as before.
 export const PRINT_DOC_HEIGHT_PX = Math.round(10 * 96) // 960
 export function printSpacerHeight(topH, bottomH) {
-  const gap = Math.floor(PRINT_DOC_HEIGHT_PX - (Number(topH) || 0) - (Number(bottomH) || 0) - 16)
+  // M-39: heights are now measured at print geometry, so the safety
+  // margin only absorbs sub-pixel rounding — 8px, not 16.
+  const gap = Math.floor(PRINT_DOC_HEIGHT_PX - (Number(topH) || 0) - (Number(bottomH) || 0) - 8)
   return gap > 0 ? gap : 0
 }
 
@@ -539,10 +541,16 @@ export function canEditSalespeople(kind, ticket, isAdmin, isNew) {
 
 export function customerSnapshot(customer, contacts, addresses) {
   if (!customer) return null
-  const primary = (contacts || []).find((c) => c.customer_id === customer.id && c.is_primary) ||
-    (contacts || []).find((c) => c.customer_id === customer.id)
-  const billing = (addresses || []).find((a) => a.customer_id === customer.id && (a.address_type === 'billing' || a.address_type === 'both')) ||
-    (addresses || []).find((a) => a.customer_id === customer.id)
+  // Deterministic choice (L-5): primary flag first, else the oldest
+  // record — never whatever order the load happened to return.
+  const byAge = (a, b) =>
+    String(a.created_at || '').localeCompare(String(b.created_at || '')) ||
+    String(a.id || '').localeCompare(String(b.id || ''))
+  const mine = (contacts || []).filter((c) => c.customer_id === customer.id).sort(byAge)
+  const primary = mine.find((c) => c.is_primary) || mine[0]
+  const myAddresses = (addresses || []).filter((a) => a.customer_id === customer.id).sort(byAge)
+  const billing = myAddresses.find((a) => a.address_type === 'billing' || a.address_type === 'both') ||
+    myAddresses[0]
   return {
     company: customer.company,
     contact_name: primary?.name || null,

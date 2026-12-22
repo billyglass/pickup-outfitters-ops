@@ -87,11 +87,15 @@ export function searchState(query, state, filters = {}) {
   const contactCustomerIds = new Set(contacts.map((c) => c.customer_id).filter(Boolean))
 
   const vehicles = (state.vehicles || []).filter((v) =>
-    vinMatches(v.vin) ||
+    (vinMatches(v.vin) ||
     contains(v.fleet_unit) ||
     contains(v.bed_size) ||
     contains(v.color) ||
-    matchedCustomerIds.has(v.customer_id)
+    matchedCustomerIds.has(v.customer_id)) &&
+    // M-17: the Retail/Fleet filter applies to vehicles and tickets
+    // too, not just the customer group.
+    (!filters.customerType ||
+      customerTypeOf((state.customers || []).find((c) => c.id === v.customer_id)) === filters.customerType)
   )
   // Only VIN-matched vehicles pull their tickets in as a VIN match —
   // a vehicle that matched by color or by belonging to the searched
@@ -155,14 +159,21 @@ export function searchState(query, state, filters = {}) {
     String(b.created_at || '').localeCompare(String(a.created_at || '')) ||
     String(a.vin || '').localeCompare(String(b.vin || ''))
   )
-  return { customers, contacts, vehicles, tickets: applyTicketFilters(tickets, filters) }
+  return { customers, contacts, vehicles, tickets: applyTicketFilters(tickets, filters, state.customers) }
 }
 
-export function applyTicketFilters(tickets, filters = {}) {
+export function applyTicketFilters(tickets, filters = {}, customers = []) {
+  const typeByCustomerId = new Map((customers || []).map((c) => [c.id, customerTypeOf(c)]))
   return (tickets || []).filter((r) => {
     const t = r.ticket
     if (filters.type && r.type !== filters.type) return false
     if (filters.status && t.status !== filters.status) return false
+    // M-17: Retail/Fleet filters tickets by their customer's type.
+    // A walk-in ticket has no customer record — walk-ins are retail.
+    if (filters.customerType) {
+      const type = t.customer_id ? typeByCustomerId.get(t.customer_id) : 'Retail'
+      if (type !== filters.customerType) return false
+    }
     if (filters.customerId === 'walk-in' && t.customer_id) return false
     if (filters.customerId && filters.customerId !== 'walk-in' && t.customer_id !== filters.customerId) return false
     if (filters.salespersonId && !(t.salesperson_ids || []).includes(filters.salespersonId)) return false

@@ -3,6 +3,7 @@ import { store } from '../lib/store.js'
 import { fmtDate, money, ticketDateStr } from '../lib/tickets.js'
 import { agingBucket, agingBucketLabel } from '../lib/arAging.js'
 import { openInvoicesForCustomer, invoiceBalance, statementTotals, recentPayments, totalCreditAvailable, overpaymentCreditForCustomer } from '../lib/arExtras.js'
+import { isPriorImportPayment } from '../lib/collected.js'
 import { formatPhone } from '../lib/phones.js'
 
 // Customer statement (Phase 3 completion, Dec 21) — Admin-only print
@@ -14,6 +15,7 @@ import { formatPhone } from '../lib/phones.js'
 // credits load on demand when the statement opens.
 export default function CustomerStatement({ customer, contacts, addresses, invoices, today, onClose }) {
   const [payments, setPayments] = useState([])
+  const [refunds, setRefunds] = useState([])
   const [creditAvailableTotal, setCreditAvailableTotal] = useState(0)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
@@ -34,6 +36,20 @@ export default function CustomerStatement({ customer, contacts, addresses, invoi
     [openInvoices, today, creditAvailableTotal, overpaymentCredit]
   )
   const recent = useMemo(() => recentPayments(payments, today, 90), [payments, today])
+  // L-12: refunds in the same 90-day window belong on the statement —
+  // money back out is account activity the customer should see.
+  const activity = useMemo(() => {
+    const cutoff = new Date(`${today}T00:00:00Z`)
+    cutoff.setUTCDate(cutoff.getUTCDate() - 90)
+    const cutoffStr = cutoff.toISOString().slice(0, 10)
+    const rows = [
+      ...recent.map((p) => ({ ...p, kind: 'payment', date: p.payment_date })),
+      ...(refunds || [])
+        .filter((r) => r.refund_date >= cutoffStr && r.refund_date <= today)
+        .map((r) => ({ ...r, kind: 'refund', date: r.refund_date })),
+    ]
+    return rows.sort((a, b) => String(b.date).localeCompare(String(a.date)))
+  }, [recent, refunds, today])
   const invoiceById = useMemo(() => new Map((invoices || []).map((i) => [i.id, i])), [invoices])
 
   useEffect(() => {
@@ -42,14 +58,16 @@ export default function CustomerStatement({ customer, contacts, addresses, invoi
       setLoading(true)
       try {
         const ids = new Set((invoices || []).map((i) => i.id))
-        const [all, credits] = await Promise.all([
+        const [all, credits, customerRefunds] = await Promise.all([
           store.listAllPayments(),
           // Pre-migration (028) credits simply don't exist yet — the
           // statement still prints, just without a credit line.
           store.listCustomerCredits(customer.id).catch(() => []),
+          store.listCreditRefunds(customer.id).catch(() => []),
         ])
         if (cancelled) return
         setPayments((all || []).filter((p) => ids.has(p.invoice_id)))
+        setRefunds(customerRefunds || [])
         setCreditAvailableTotal(totalCreditAvailable(credits))
       } catch (err) {
         if (!cancelled) setError(err.message || 'Could not load statement activity.')
@@ -73,7 +91,10 @@ export default function CustomerStatement({ customer, contacts, addresses, invoi
   return (
     <div className="print-sheet">
       <div className="print-actions">
-        <button className="btn" type="button" onClick={() => window.print()}>Print</button>
+        {/* M-26: never print a half-loaded statement. */}
+        <button className="btn" type="button" disabled={loading || !!error} onClick={() => window.print()}>
+          {loading ? 'Loading…' : 'Print'}
+        </button>
         <button className="btn secondary" type="button" onClick={onClose}>Close</button>
       </div>
       {error && <div className="error">{error}</div>}
@@ -131,16 +152,16 @@ export default function CustomerStatement({ customer, contacts, addresses, invoi
           <table className="print-lines statement-lines">
             <thead><tr><th>Date</th><th>Invoice</th><th>Method</th><th>Reference</th><th>Amount</th></tr></thead>
             <tbody>
-              {recent.map((p) => (
-                <tr key={p.id}>
-                  <td>{fmtDate(p.payment_date)}</td>
-                  <td>{invoiceById.get(p.invoice_id)?.number || '—'}</td>
+              {activity.map((p) => (
+                <tr key={`${p.kind}-${p.id}`}>
+                  <td>{fmtDate(p.date)}</td>
+                  <td>{p.kind === 'refund' ? 'Refund' : invoiceById.get(p.invoice_id)?.number || '—'}</td>
                   <td>{p.method || '—'}</td>
-                  <td>{p.reference || '—'}</td>
-                  <td>${money(p.amount)}</td>
+                  <td>{isPriorImportPayment(p) ? 'Prior payment (in QuickBooks)' : p.reference || '—'}</td>
+                  <td>{p.kind === 'refund' ? `−$${money(p.amount)}` : `$${money(p.amount)}`}</td>
                 </tr>
               ))}
-              {recent.length === 0 && <tr><td colSpan="5">No payments received in the last 90 days.</td></tr>}
+              {activity.length === 0 && <tr><td colSpan="5">No payments received in the last 90 days.</td></tr>}
             </tbody>
           </table>
         )}

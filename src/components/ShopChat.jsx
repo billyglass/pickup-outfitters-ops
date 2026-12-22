@@ -20,7 +20,9 @@ export default function ShopChat({ data, user, isAdmin, hasNewChat, onChatSeen }
   const [sending, setSending] = useState(false)
   const [confirmDeleteId, setConfirmDeleteId] = useState(null)
   const [visibleTick, setVisibleTick] = useState(0)
+  const [onScreen, setOnScreen] = useState(false)
   const listRef = useRef(null)
+  const cardRef = useRef(null)
   // Minimize (Nov 27): the header stays, the messages hide with CSS —
   // the component stays mounted, so the 20-second poll below keeps
   // running while collapsed. Expanding re-scrolls to the bottom.
@@ -70,15 +72,31 @@ export default function ShopChat({ data, user, isAdmin, hasNewChat, onChatSeen }
     return others.map((m) => m.created_at).sort().pop() || null
   }, [messages, user?.id])
 
-  // When there is a new message and the browser tab is visible, wait
-  // 10 seconds (the user is looking at the board), then mark seen.
-  // Re-arms when a newer message arrives; clears when the tab hides or
-  // the dot goes away. Never marks seen while the tab is hidden.
+  // Is the chat card actually in the viewport? (M-35: the board can
+  // be mounted but scrolled past — that is not "seen".)
   useEffect(() => {
-    if (!hasNewChat || document.visibilityState !== 'visible') return undefined
+    const el = cardRef.current
+    if (!el || typeof IntersectionObserver === 'undefined') {
+      setOnScreen(true)
+      return undefined
+    }
+    const io = new IntersectionObserver(
+      (entries) => setOnScreen(entries.some((e) => e.isIntersecting)),
+      { threshold: 0.25 }
+    )
+    io.observe(el)
+    return () => io.disconnect()
+  }, [])
+
+  // When there is a new message and the board is genuinely in front
+  // of the user — tab visible, card expanded, card on screen — wait
+  // 10 seconds (they are looking at it), then mark seen. Collapsed
+  // or scrolled-away never marks seen (M-35).
+  useEffect(() => {
+    if (!hasNewChat || collapsed || !onScreen || document.visibilityState !== 'visible') return undefined
     const t = setTimeout(() => { markSeen() }, 10000)
     return () => clearTimeout(t)
-  }, [hasNewChat, latestOtherAt, visibleTick]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, [hasNewChat, latestOtherAt, visibleTick, collapsed, onScreen]) // eslint-disable-line react-hooks/exhaustive-deps
 
   // Tab becomes visible again with a new message waiting: re-arm the
   // timer above. (visibilitychange to hidden also bumps the tick, which
@@ -124,7 +142,7 @@ export default function ShopChat({ data, user, isAdmin, hasNewChat, onChatSeen }
   }
 
   return (
-    <div className="card chat-card">
+    <div className="card chat-card" ref={cardRef}>
       <div className="row-between">
         <h2 style={{ marginTop: 0 }}>Shop chat{hasNewChat && <span className="chat-dot" title="New message" />}</h2>
         <CollapseButton collapsed={collapsed} onToggle={toggle} label="Shop chat" />

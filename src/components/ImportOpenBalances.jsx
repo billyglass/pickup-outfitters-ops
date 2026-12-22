@@ -33,6 +33,9 @@ export default function ImportOpenBalances({ customers, contacts, invoices, user
 
   async function onFile(e) {
     const file = e.target.files?.[0]
+    // L-9: clear the input so picking the SAME file again (after
+    // fixing it) fires onChange instead of doing nothing.
+    e.target.value = ''
     if (!file) return
     setError('')
     setSummary('')

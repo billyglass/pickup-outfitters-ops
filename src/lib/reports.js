@@ -37,7 +37,7 @@ import {
   todayStr,
 } from './tickets.js'
 import { ticketDate } from './adminMetrics.js'
-import { isOpenBill } from './ap.js'
+import { isOpenBill, billOverpaymentCredit } from './ap.js'
 import { invoiceSaleFigures } from './endOfDay.js'
 import { collectedSummary } from './collected.js'
 
@@ -139,16 +139,22 @@ export function reportMonthKeys(bounds, today, activityKeys = []) {
   const t = today || todayStr()
   const startKey = bounds?.start ? monthKeyOf(bounds.start) : null
   const endKey = bounds?.end ? monthKeyOf(bounds.end) : monthKeyOf(t)
-  if (startKey) {
+  // L-11: a future custom period (start after today, no end) used to
+  // produce an empty month table under nonzero KPI tiles. When the
+  // bounds don't bracket any month, fall back to the activity months;
+  // activity outside the bounds' months (future-dated rows in an
+  // open-ended period) is unioned in so months always foot to KPIs.
+  const activity = [...new Set((activityKeys || []).filter(Boolean))].sort()
+  if (startKey && startKey <= endKey) {
     const keys = []
     let k = startKey
     while (k <= endKey && keys.length <= 24) {
       keys.push(k)
       k = addMonthsToKey(k, 1)
     }
-    if (keys.length <= 24) return keys
+    if (keys.length <= 24) return [...new Set([...keys, ...activity])].sort()
   }
-  return [...new Set(activityKeys.filter(Boolean))].sort()
+  return activity
 }
 
 // --- Shared invoice set ------------------------------------------------------
@@ -328,6 +334,9 @@ export function paymentsByMethod(payments, refunds, bounds, { credits = [], invo
     unapplied: { count: c.unappliedItems.length, total: c.unappliedTotal, items: c.unappliedItems },
     creditApplied: { count: c.creditAppliedItems.length, total: c.creditAppliedTotal, items: c.creditAppliedItems },
     voidPayments: { count: c.voidItems.length, total: c.voidTotal, items: c.voidItems },
+    // M-29: prior payments already collected in QuickBooks — shown,
+    // never counted as collected in any period.
+    priorImport: { count: c.priorImportItems.length, total: c.priorImportTotal, items: c.priorImportItems },
     refunds: { count: c.refundItems.length, total: c.refundsTotal, items: c.refundItems },
     collected: c.grossCollected,
     net: c.netCollected,
@@ -455,6 +464,7 @@ export function vendorSpend(vendors, bills, billPayments, bounds) {
         billed: 0,
         paid: 0,
         openBalance: 0,
+        creditBalance: 0,
         bills: [],
       })
     }
@@ -480,6 +490,16 @@ export function vendorSpend(vendors, bills, billPayments, bounds) {
     if (!isOpenBill(bill)) continue
     const row = rowFor(bill.vendor_id)
     row.openBalance = roundCents(row.openBalance + Number(bill.balance_due ?? bill.amount ?? 0))
+  }
+  // M-27: overpaid bills net against the vendor's open balance (a
+  // vendor with only an overpayment still gets a row, negative open =
+  // credit with that vendor).
+  for (const bill of bills || []) {
+    const credit = billOverpaymentCredit(bill)
+    if (!credit) continue
+    const row = rowFor(bill.vendor_id)
+    row.creditBalance = roundCents(row.creditBalance + credit)
+    row.openBalance = roundCents(row.openBalance - credit)
   }
   return [...byVendor.values()].sort((a, b) => b.billed - a.billed || b.paid - a.paid || b.openBalance - a.openBalance)
 }

@@ -23,6 +23,15 @@
 // the date/method fall back to the split-payment group's payment rows
 // when the credit carries a payment_group_id, else to the credit's
 // created date and method 'Other'.
+//
+// Prior payments from a QuickBooks open-balance import (bug hunt
+// M-29) are NOT collected money in any period: the cash arrived in
+// QuickBooks before this app existed, and dating the row at the
+// invoice date restated collections history (a November invoice
+// imported in December showed November collections). The import
+// writes them with reference 'QuickBooks import' and the note below;
+// they keep the invoice balance right and show on the statement and
+// Payments tab flagged, but never count as collected.
 import { roundCents, shopDayStr } from './tickets.js'
 
 export const COLLECTED_METHODS = ['Cash', 'Check', 'Card', 'Other']
@@ -60,6 +69,7 @@ function invoiceMap(invoices) {
 // counts — the money was taken; only a known-Void invoice excludes it.
 export function isCollectedPayment(payment, invoices) {
   if (!payment || isCreditMethod(payment.method)) return false
+  if (isPriorImportPayment(payment)) return false
   const inv = invoiceMap(invoices).get(payment.invoice_id)
   return inv?.status !== 'Void'
 }
@@ -67,6 +77,18 @@ export function isCollectedPayment(payment, invoices) {
 export function isVoidInvoicePayment(payment, invoices) {
   if (!payment) return false
   return invoiceMap(invoices).get(payment.invoice_id)?.status === 'Void'
+}
+
+// M-29: the prior-payments row an open-balance import writes for money
+// already collected in QuickBooks. Identified by the exact reference
+// + note the import stamps (all three write paths: RPC, legacy,
+// local) — a hand-typed payment would need both verbatim to collide.
+export const PRIOR_IMPORT_REFERENCE = 'QuickBooks import'
+export const PRIOR_IMPORT_NOTE = 'Prior payments imported from QuickBooks'
+export function isPriorImportPayment(payment) {
+  return !!payment &&
+    String(payment.reference || '').trim() === PRIOR_IMPORT_REFERENCE &&
+    String(payment.note || '').trim() === PRIOR_IMPORT_NOTE
 }
 
 // When/how an unapplied remainder was received. New credits carry
@@ -103,9 +125,11 @@ export function collectedSummary({ payments, credits, refunds, invoices, bounds 
   const paymentItems = []
   const creditAppliedItems = []
   const voidItems = []
+  const priorImportItems = []
   for (const p of pays) {
     if (!inPeriod(p.payment_date)) continue
     if (isVoidInvoicePayment(p, byId)) voidItems.push(p)
+    else if (isPriorImportPayment(p)) priorImportItems.push(p)
     else if (isCreditMethod(p.method)) creditAppliedItems.push(p)
     else paymentItems.push(p)
   }
@@ -151,6 +175,8 @@ export function collectedSummary({ payments, credits, refunds, invoices, bounds 
     creditAppliedItems,
     voidTotal: sum(voidItems, (p) => p.amount),
     voidItems,
+    priorImportTotal: sum(priorImportItems, (p) => p.amount),
+    priorImportItems,
     byMethod,
   }
 }

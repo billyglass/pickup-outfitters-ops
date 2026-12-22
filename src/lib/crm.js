@@ -53,10 +53,12 @@ export function withCustomersView(map, userId, view) {
   return next
 }
 
-// Primary contact: the is_primary contact, else the first contact listed
-// for the company; null when the company has no contacts.
+// Primary contact: the is_primary contact, else the oldest contact
+// for the company (deterministic — L-5); null when none.
 export function primaryContact(contacts) {
-  const list = (contacts || []).filter(Boolean)
+  const list = (contacts || []).filter(Boolean).sort((a, b) =>
+    String(a.created_at || '').localeCompare(String(b.created_at || '')) ||
+    String(a.id || '').localeCompare(String(b.id || '')))
   return list.find((c) => c.is_primary) || list[0] || null
 }
 

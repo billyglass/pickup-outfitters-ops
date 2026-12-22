@@ -21,10 +21,18 @@ export function formatPhone(value) {
 }
 
 // Does a search query match a phone? Digits compare, so typing 3148920032
-// finds (314) 892-0032. A query with no digits falls back to plain text.
+// finds (314) 892-0032, and the last 4 digits alone find it too (M-33).
+// But the query must actually BE a phone fragment (bug hunt M-38):
+// extracting digits from any text made "A1" or "Route 66" digit-match
+// nearly every contact. Rule: at least 4 digits, and nothing in the
+// query but digits and phone punctuation (spaces, dashes, parens, dots,
+// a leading +). A query with letters never phone-matches.
 export function phoneMatches(query, phone) {
-  const qd = digitsOnly(query)
+  const q = String(query || '').trim()
+  const qd = digitsOnly(q)
   const pd = digitsOnly(phone)
-  if (qd && pd) return pd.includes(qd)
-  return String(phone || '').toLowerCase().includes(String(query || '').toLowerCase())
+  if (!qd || !pd) return false
+  if (qd.length < 4) return false
+  if (!/^[+()\-.\s\d]+$/.test(q)) return false
+  return pd.includes(qd)
 }

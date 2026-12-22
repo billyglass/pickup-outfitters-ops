@@ -83,7 +83,7 @@ export default function AdminMetrics({ data, today, userId, onOpenCustomer, onOp
         <span className="row" style={{ gap: 6, flexWrap: 'nowrap' }}>
           <div className="row" role="group" aria-label="Metrics period">
             {METRIC_PERIODS.map((p) => (
-              <button key={p.id} type="button" className={period === p.id ? 'btn small' : 'btn secondary small'} onClick={() => setPeriod(p.id)}>
+              <button key={p.id} type="button" className={period === p.id ? 'btn small' : 'btn secondary small'} onClick={() => { setPeriod(p.id); setDrill(null) }}>
                 {p.label}
               </button>
             ))}

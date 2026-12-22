@@ -86,7 +86,9 @@ export function parseImportAmount(value) {
   } else if (s.startsWith('+')) {
     s = s.slice(1)
   }
-  if (!/^\d*(\.\d+)?$/.test(s) || s === '' || s === '.') return null
+  // "5." is five dollars (L-10) — Excel writes it, QuickBooks accepts
+  // it; only a bare "." or non-numeric text is a bad amount.
+  if (!/^(\d+(\.\d*)?|\.\d+)$/.test(s)) return null
   const n = roundCents(Number(s))
   return negative ? -n : n
 }
@@ -162,20 +164,58 @@ export const VENDOR_HEADER_ALIASES = {
   is_1099: ['1099', 'Is 1099', '1099 Vendor', 'Track 1099', 'Eligible for 1099', '1099 Tracking'],
 }
 
+// QuickBooks Online's vendor export sometimes carries the whole
+// billing address in one cell ("123 Main St, St. Ann, MO 63074", or
+// newline-separated) with no separate City/State/ZIP columns (L-10).
+// Split it when the parts are recognizable; anything unrecognized
+// stays whole in Street rather than guessing wrong.
+export function splitCombinedAddress(street) {
+  const raw = String(street || '').trim()
+  if (!raw) return { street: '', city: '', state: '', zip: '' }
+  const parts = raw.split(/[\n,]+/).map((p) => p.trim()).filter(Boolean)
+  if (parts.length >= 3) {
+    const last = parts[parts.length - 1]
+    const m = last.match(/^([A-Za-z]{2})\s+(\d{5}(?:-\d{4})?)$/)
+    if (m) {
+      return {
+        street: parts.slice(0, -2).join(', '),
+        city: parts[parts.length - 2],
+        state: m[1].toUpperCase(),
+        zip: m[2],
+      }
+    }
+    const zipOnly = last.match(/^(\d{5}(?:-\d{4})?)$/)
+    const stateOnly = parts[parts.length - 2].match(/^([A-Za-z]{2})$/)
+    if (zipOnly && stateOnly && parts.length >= 4) {
+      return {
+        street: parts.slice(0, -3).join(', '),
+        city: parts[parts.length - 3],
+        state: stateOnly[1].toUpperCase(),
+        zip: zipOnly[1],
+      }
+    }
+  }
+  return { street: raw, city: '', state: '', zip: '' }
+}
+
 // One CSV row -> a vendor ready for store.saveVendor, or { error }.
 export function normalizeVendorRow(row) {
   const f = mapImportRow(row, VENDOR_HEADER_ALIASES)
   if (!f.company) return { error: 'Missing vendor/company name' }
+  // Only split when the file gave no separate city/state/zip.
+  const addr = (!f.city && !f.state && !f.zip)
+    ? splitCombinedAddress(f.street)
+    : { street: f.street, city: f.city, state: f.state, zip: f.zip }
   return {
     vendor: {
       company: f.company,
       contact_name: f.contact_name || null,
       phone: f.phone || null,
       email: f.email || null,
-      street: f.street || null,
-      city: f.city || null,
-      state: f.state || null,
-      zip: f.zip || null,
+      street: addr.street || null,
+      city: addr.city || null,
+      state: addr.state || null,
+      zip: addr.zip || null,
       payment_terms: normalizeTerms(f.payment_terms) || 'Net 30',
       tax_id: f.tax_id || null,
       is_1099: parseYesNo(f.is_1099),
@@ -228,7 +268,12 @@ export function normalizeOpenInvoiceRow(row, { balanceColumnPresent = true } = {
     return { skip: `Not an invoice (${f.type})` }
   }
   if (!f.customer && !f.number) return { skip: 'Blank / subtotal row' }
-  if (/^total/i.test(f.customer)) return { skip: 'Subtotal row' }
+  // QBO subtotal lines read "Total" or "Total for <customer>" and
+  // carry no invoice number. A real company named "Total Trucking
+  // LLC" WITH an invoice number is a customer, not a subtotal (L-10).
+  if (!f.number && /^total(\s+for\b.*)?$/i.test(f.customer.trim())) {
+    return { skip: 'Subtotal row' }
+  }
   if (!f.customer) return { error: 'Missing customer name' }
   if (!f.number) return { error: 'Missing invoice number' }
   const date = parseImportDate(f.date)
@@ -331,7 +376,10 @@ export function deriveImportedInvoice(invoice, customer) {
     const [y, m, day] = String(invoice.date).split('-').map(Number)
     due_date = new Date(Date.UTC(y, m - 1, day + termsDays(payment_terms))).toISOString().slice(0, 10)
   }
-  if (payment_terms === 'COD' && !invoice.dueDate) due_date = null
+  // COD never carries a due date (L-10) — an explicit Due Date cell on
+  // a COD row used to survive and age the invoice past-due, against
+  // the shop rule that COD is due at the counter.
+  if (payment_terms === 'COD') due_date = null
   return {
     status: paidAlready > 0 ? 'Partially Paid' : 'Billed',
     paidAlready,

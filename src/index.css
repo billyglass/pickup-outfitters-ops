@@ -88,7 +88,9 @@ table:not(.print-lines):not(.print-meta):not(.print-totals) thead th { backgroun
    notes, payment history): the same alternating tint. :nth-of-type
    counts only divs, so a heading or intro paragraph above the rows does
    not shift the pattern — the first row stays white, like the tables. */
-.result-row:nth-of-type(even), .zebra-row:nth-of-type(even) { background: #f7f6f3; }
+/* L-17: count only the rows themselves — an error/notice div above the
+   list used to flip the whole stripe pattern. */
+.result-row:nth-child(even of .result-row), .zebra-row:nth-child(even of .zebra-row) { background: #f7f6f3; }
 /* Row actions stay on one line, compact buttons. */
 .row.actions { flex-wrap: nowrap; gap: 6px; }
 .btn.small { padding: 6px 10px; font-size: 13px; }
@@ -269,6 +271,13 @@ button.month-col:hover .month-label { color: var(--orange-dark); text-decoration
 .print-sheet { max-width: 800px; margin: 0 auto; }
 .print-actions { display: flex; gap: 10px; margin-bottom: 12px; }
 .print-doc { background: #fff; border: 1px solid #999; padding: 28px 32px; font-size: 14px; color: #000; display: flex; flex-direction: column; min-height: 900px; }
+/* M-39: one synchronous measuring pass at print geometry (7.5in =
+   720px content, no padding, tightened bottom margins — exactly what
+   @media print produces) so the spacer height is computed from the
+   heights that will actually print. */
+.print-doc.print-measuring { width: 720px; max-width: 720px; padding: 0; border-width: 0; }
+.print-measuring .print-bottom .print-cols { margin: 8px 0; }
+.print-measuring .print-bottom .print-thanks { margin-top: 12px; }
 .print-spacer { flex: 1 0 auto; }
 .print-logo { font-size: 24px; font-weight: 800; font-style: italic; letter-spacing: 0.5px; }
 .print-header { display: flex; justify-content: space-between; gap: 20px; border-bottom: 2px solid #000; padding-bottom: 12px; margin-bottom: 16px; }
@@ -329,6 +338,10 @@ button.month-col:hover .month-label { color: var(--orange-dark); text-decoration
 @media print {
   body { background: #fff; }
   .topbar, .banner, .print-actions, .global-search, .chat-card { display: none !important; }
+  /* M-26/L-21: screen messages and action buttons never print —
+     a load error or a header button on paper helps nobody. (Only
+     .btn: metric-link/month bars carry data and stay.) */
+  .error, .warn, .success, .btn { display: none !important; }
   .container { max-width: none; margin: 0; padding: 0; }
   .print-sheet { max-width: none; }
   .print-doc { border: 0; padding: 0; height: 10in; }
@@ -464,7 +477,7 @@ button.month-col:hover .month-label { color: var(--orange-dark); text-decoration
   .dark table.list tfoot td { border-top-color: #555; }
   .dark th, .dark td { border-bottom-color: #333; }
   /* Div list rows: same alternating tint as the tables. */
-  .dark .result-row:nth-of-type(even), .dark .zebra-row:nth-of-type(even) { background: #262626; }
+  .dark .result-row:nth-child(even of .result-row), .dark .zebra-row:nth-child(even of .zebra-row) { background: #262626; }
   .dark .result-row + .result-row { border-top-color: #333; }
   .dark .metric-row { border-top-color: #333; }
   /* The 1px #eee divider lines are inline styles (CustomerNotes,

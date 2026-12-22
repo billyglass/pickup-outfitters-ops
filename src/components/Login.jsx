@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { signIn, requireActiveProfile, updatePassword, requestPasswordReset, getSession, isInviteOrRecoveryCallback, clearAuthHash } from '../lib/auth.js'
+import { signIn, signOut, requireActiveProfile, updatePassword, requestPasswordReset, getSession, isInviteOrRecoveryCallback, clearAuthHash } from '../lib/auth.js'
 import { supabaseConfigured } from '../lib/supabase.js'
 
 // Set-password screen: shown when a user arrives via a Supabase invite
@@ -136,7 +136,14 @@ export default function Login({ onAuthed }) {
       <SetPassword
         user={inviteUser}
         onDone={onAuthed}
-        onSignOut={() => { setInviteUser(null); clearAuthHash() }}
+        onSignOut={async () => {
+          // M-37: actually end the invite/recovery session — clearing
+          // local state alone left it live, and a refresh landed on
+          // the dashboard with no password ever set.
+          setInviteUser(null)
+          clearAuthHash()
+          await signOut()
+        }}
       />
     )
   }

@@ -25,10 +25,12 @@ export function expiringQuotes(quotes, today) {
 
 // Draft invoices, newest first, capped at 8.
 export function draftInvoices(invoices) {
-  return (invoices || [])
+  const all = (invoices || [])
     .filter((i) => i.status === 'Draft')
     .sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')))
-    .slice(0, 8)
+  // L-14: carry the true total so the card title never reads a capped
+  // list as the whole count.
+  return { items: all.slice(0, 8), total: all.length }
 }
 
 // Display units: whole numbers without a decimal point, fractions trimmed.
@@ -95,8 +97,8 @@ export function makesCount(vehicles) {
 
 // Customers carrying a flag, A–Z by company, capped at 8.
 export function flaggedCustomers(customers) {
-  return (customers || [])
+  const all = (customers || [])
     .filter((c) => String(c.flag || '').trim())
     .sort((a, b) => String(a.company || '').localeCompare(String(b.company || '')))
-    .slice(0, 8)
+  return { items: all.slice(0, 8), total: all.length }
 }

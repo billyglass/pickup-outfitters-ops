@@ -3,7 +3,8 @@ import { store, stableActionKey, clearActionKey } from '../lib/store.js'
 import { fmtDate, money, roundCents } from '../lib/tickets.js'
 import {
   AP_BUCKETS, apBucketLabel, apAgingBucket, apAgingSummary, apDaysPastDue,
-  billDueDate, findDuplicateBill, isOpenBill, vendorOpenBalance,
+  billDueDate, billOverpaymentCredit, findDuplicateBill, isOpenBill,
+  vendorCreditBalance, vendorNetBalance, vendorOpenBalance,
   vendorPaidInYear, EXPENSE_CATEGORIES,
 } from '../lib/ap.js'
 import { downloadCsv } from '../lib/csv.js'
@@ -239,7 +240,7 @@ function BillPayments({ bill, payments, profiles, today, userId, onRecorded, onD
 // vendors list and navigation. Delete is only offered when the vendor
 // has no bills — otherwise Deactivate keeps the history intact while
 // taking the vendor out of the bill picker.
-function VendorForm({ vendor, billCount, onBack, onSaved, onDeleted }) {
+function VendorForm({ vendor, billCount, existingVendors, onBack, onSaved, onDeleted }) {
   const [draft, setDraft] = useState(() => ({
     id: vendor?.id || null,
     version: vendor?.version ?? null,
@@ -260,9 +261,18 @@ function VendorForm({ vendor, billCount, onBack, onSaved, onDeleted }) {
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
   const [confirmDelete, setConfirmDelete] = useState(false)
+  const [dupConfirmed, setDupConfirmed] = useState(false)
   const saveKeyRef = useRef(null) // batch 3 idempotency
   const deleteBillKeyRef = useRef(null)
-  const patch = (p) => setDraft((d) => ({ ...d, ...p }))
+  const patch = (p) => { setDraft((d) => ({ ...d, ...p })); if (p.company !== undefined) setDupConfirmed(false) }
+  // M-30: typing an existing vendor's name again splits bills, open
+  // balance, and 1099 totals across two records — warn like the
+  // import does, save-anyway stays possible.
+  const duplicateVendor = (existingVendors || []).find((v) =>
+    v.id !== draft.id &&
+    String(vendorName(v)).trim().toLowerCase() === draft.company.trim().toLowerCase() &&
+    draft.company.trim() !== ''
+  )
   const termsOptions = TERMS_OPTIONS.includes(draft.payment_terms)
     ? TERMS_OPTIONS
     : [draft.payment_terms, ...TERMS_OPTIONS]
@@ -270,6 +280,11 @@ function VendorForm({ vendor, billCount, onBack, onSaved, onDeleted }) {
   async function save(overrides = {}) {
     const next = { ...draft, ...overrides }
     if (!next.company.trim()) { setError('Enter the vendor name.'); return }
+    if (duplicateVendor && !dupConfirmed && overrides.active === undefined) {
+      setError(`A vendor named “${vendorName(duplicateVendor)}” already exists${duplicateVendor.active === false ? ' (inactive)' : ''} — saving creates a second record and splits bills and 1099 totals. Use the existing vendor, or save anyway below.`)
+      setDupConfirmed(true)
+      return
+    }
     setError('')
     setBusy(true)
     try {
@@ -364,7 +379,7 @@ function VendorForm({ vendor, billCount, onBack, onSaved, onDeleted }) {
         <textarea rows={3} value={draft.notes} onChange={(e) => patch({ notes: e.target.value })} />
       </div>
       <div className="row" style={{ marginTop: 16 }}>
-        <button type="button" className="btn" disabled={busy} onClick={() => save()}>{busy ? 'Saving…' : draft.id ? 'Save changes' : 'Add vendor'}</button>
+        <button type="button" className="btn" disabled={busy} onClick={() => save()}>{busy ? 'Saving…' : duplicateVendor && dupConfirmed ? 'Save anyway' : draft.id ? 'Save changes' : 'Add vendor'}</button>
         <button type="button" className="btn secondary" onClick={onBack}>Cancel</button>
       </div>
       {draft.id && (
@@ -855,7 +870,9 @@ export default function AccountsPayable({ data, today, userId }) {
       b.category || '',
       b.memo || b.notes || '',
       (Number(b.amount) || 0).toFixed(2),
-      (Number(b.balance_due ?? b.amount) || 0).toFixed(2),
+      // M-27: a Void bill owes nothing — exporting its stored
+      // balance overstated any summed Balance column.
+      (b.status === 'Void' ? 0 : Number(b.balance_due ?? b.amount) || 0).toFixed(2),
       b.status,
     ])
     downloadCsv(`ap-bills-${today}.csv`, headers, rows)
@@ -863,26 +880,36 @@ export default function AccountsPayable({ data, today, userId }) {
 
   function exportAging() {
     // AP aging summary, one row per vendor — the QuickBooks AP Aging
-    // Summary shape. Respects the vendor/search filters; open bills only.
-    const headers = ['Vendor', 'Current', '1-30 Days', '31-60 Days', '61-90 Days', '90+ Days', 'Total Open']
+    // Summary shape. Respects the vendor/search filters; open bills
+    // only, with overpayment credits as their own column netted into
+    // Net Payable (M-27).
+    const headers = ['Vendor', 'Current', '1-30 Days', '31-60 Days', '61-90 Days', '90+ Days', 'Total Open', 'Credits (overpaid)', 'Net Payable']
     const byVendor = new Map()
+    const rowFor = (vendorId) => {
+      if (!byVendor.has(vendorId)) byVendor.set(vendorId, { current: 0, '1-30': 0, '31-60': 0, '61-90': 0, '90+': 0, total: 0, credits: 0 })
+      return byVendor.get(vendorId)
+    }
     for (const bill of filteredBills) {
       if (!isOpenBill(bill)) continue
-      const key = bill.vendor_id
-      if (!byVendor.has(key)) byVendor.set(key, { current: 0, '1-30': 0, '31-60': 0, '61-90': 0, '90+': 0, total: 0 })
-      const row = byVendor.get(key)
+      const row = rowFor(bill.vendor_id)
       const bal = roundCents(Number(bill.balance_due ?? bill.amount ?? 0))
       const bucket = apAgingBucket(bill, today)
       row[bucket] = roundCents(row[bucket] + bal)
       row.total = roundCents(row.total + bal)
     }
+    for (const bill of filteredBills) {
+      const credit = billOverpaymentCredit(bill)
+      if (!credit) continue
+      const row = rowFor(bill.vendor_id)
+      row.credits = roundCents(row.credits + credit)
+    }
     const rows = [...byVendor.entries()]
       .map(([vendorId, r]) => ({ name: vendorName(vendorById.get(vendorId)), r }))
       .sort((a, b) => a.name.localeCompare(b.name))
-      .map(({ name, r }) => [name, r.current.toFixed(2), r['1-30'].toFixed(2), r['31-60'].toFixed(2), r['61-90'].toFixed(2), r['90+'].toFixed(2), r.total.toFixed(2)])
+      .map(({ name, r }) => [name, r.current.toFixed(2), r['1-30'].toFixed(2), r['31-60'].toFixed(2), r['61-90'].toFixed(2), r['90+'].toFixed(2), r.total.toFixed(2), (-r.credits).toFixed(2), roundCents(r.total - r.credits).toFixed(2)])
     const totals = rows.reduce(
       (acc, row) => acc.map((v, i) => roundCents(v + (Number(row[i + 1]) || 0))),
-      [0, 0, 0, 0, 0, 0]
+      [0, 0, 0, 0, 0, 0, 0, 0]
     )
     rows.push(['TOTAL', ...totals.map((v) => v.toFixed(2))])
     downloadCsv(`ap-aging-${today}.csv`, headers, rows)
@@ -945,6 +972,7 @@ export default function AccountsPayable({ data, today, userId }) {
       <VendorForm
         key={editingVendor?.id || 'new-vendor'}
         vendor={editingVendor}
+        existingVendors={vendors}
         billCount={editingVendor ? bills.filter((b) => b.vendor_id === editingVendor.id).length : 0}
         onBack={() => setScreen(vendorReturn === 'bill' ? 'bill' : 'list')}
         onSaved={handleVendorSaved}
@@ -974,6 +1002,12 @@ export default function AccountsPayable({ data, today, userId }) {
         </div>
         <div className="stat-strip" style={{ marginTop: 12 }}>
           <div className="stat"><span className="num">${money(vendorOpenBalance(bills, historyVendorId))}</span><span className="label">Open balance</span></div>
+          {vendorCreditBalance(bills, historyVendorId) > 0 && (
+            <>
+              <div className="stat"><span className="num">−${money(vendorCreditBalance(bills, historyVendorId))}</span><span className="label">Credit (overpaid)</span></div>
+              <div className="stat"><span className="num">${money(vendorNetBalance(bills, historyVendorId))}</span><span className="label">Net owed</span></div>
+            </>
+          )}
           <div className="stat"><span className="num">${money(vendorPaidInYear(allPayments, bills, historyVendorId, year))}</span><span className="label">Paid in {year}</span></div>
           <div className="stat"><span className="num">{vendorBills.length}</span><span className="label">Bills on file</span></div>
         </div>
@@ -1023,6 +1057,12 @@ export default function AccountsPayable({ data, today, userId }) {
         <p className="muted small">What the shop owes vendors, most urgent first. Aging runs off each bill&apos;s due date (bill date + vendor terms). Click a bill to open it and record payments.</p>
         <div className="stat-strip">
           <div className="stat"><span className="num">${money(summary.total)}</span><span className="label">Total open ({openCount})</span></div>
+          {summary.credits > 0 && (
+            <>
+              <div className="stat"><span className="num">−${money(summary.credits)}</span><span className="label">Vendor credits (overpaid)</span></div>
+              <div className="stat"><span className="num">${money(summary.netPayable)}</span><span className="label">Net payable</span></div>
+            </>
+          )}
           <div className="stat"><span className="num">${money(summary.overdue)}</span><span className="label">Overdue</span></div>
           <div className="stat"><span className="num">${money(summary.dueNext7)}</span><span className="label">Due in next 7 days</span></div>
           {AP_BUCKETS.map((b) => (
@@ -1132,7 +1172,12 @@ export default function AccountsPayable({ data, today, userId }) {
                     <td>{v.contact_name || '—'}</td>
                     <td>{v.phone ? formatPhone(v.phone) : '—'}</td>
                     <td>{v.payment_terms || 'Net 30'}</td>
-                    <td className="num">${money(vendorOpenBalance(bills, v.id))}</td>
+                    <td className="num">
+                      ${money(vendorNetBalance(bills, v.id))}
+                      {vendorCreditBalance(bills, v.id) > 0 && (
+                        <div className="muted small">incl. −${money(vendorCreditBalance(bills, v.id))} credit</div>
+                      )}
+                    </td>
                     <td><button type="button" className="btn secondary small" onClick={() => { setHistoryVendorId(v.id); setScreen('vendor-history') }}>History</button></td>
                     <td><button type="button" className="btn secondary small" onClick={() => { setEditingVendor(v); setVendorReturn('list'); setScreen('vendor') }}>Edit</button></td>
                   </tr>

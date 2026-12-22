@@ -176,6 +176,14 @@ export default function App() {
           if (p && p.active) {
             setUser(session.user)
             setProfile(p)
+            // L-18: apply this user's prefs in the same render, not
+            // one frame later via effect.
+            setDarkMode(getDarkMode(readDarkModeMap(), session.user.id))
+            setCustomersView(getCustomersView(readCustomersViewMap(), session.user.id))
+          } else {
+            // L-20: a live session with no (or a deactivated) profile
+            // signs out instead of looping on refresh.
+            await signOut()
           }
         }
       }
@@ -271,13 +279,50 @@ export default function App() {
   function onAuthed(u, p) {
     setUser(u)
     setProfile(p)
+    // L-18: this user's prefs apply immediately, no flash of the
+    // previous user's dark mode / customers view.
+    setDarkMode(getDarkMode(readDarkModeMap(), u?.id))
+    setCustomersView(getCustomersView(readCustomersViewMap(), u?.id))
   }
 
   async function doSignOut() {
     if (supabaseConfigured) await signOut()
+    // M-36: clear EVERYTHING the previous user loaded — on a shared
+    // shop computer the next sign-in must not glimpse the last
+    // person's data, search, or profile while the reload runs.
     setUser(null)
     setProfile(null)
     setTab('dashboard')
+    setData({ customers: [], contacts: [], addresses: [], vehicles: [], quotes: [], invoices: [], quoteLines: [], invoiceLines: [], products: [], profiles: [], settings: null })
+    setError('')
+    setCustomerFilter('')
+    setCustomerTypeFilter('')
+    setPeopleFilter('')
+    setVehicleFilter('')
+    setSelectedCustomerId(null)
+    setStatementCustomerId(null)
+    setHighlightContactId(null)
+    setEditingCustomer(undefined)
+    setEditingVehicle(undefined)
+    setExpandedVehicleId(null)
+    setOpenInvoiceId(null)
+    setOpenQuoteId(null)
+    setReturnTab(null)
+    setProductInvoicePrefill(null)
+    setPreselectedCustomerId('')
+    setSearchQuery('')
+    setSearchResults(null)
+    setSearchFilters({ type: '', status: '', customerId: '', customerType: '', salespersonId: '', from: '', to: '' })
+    setSearchSuggestOpen(false)
+    setDarkMode(false)
+    setCustomersView('companies')
+    setMfaQr('')
+    setMfaCode('')
+    setMfaMsg('')
+    setPwNew('')
+    setPwConfirm('')
+    setPwMsg('')
+    setPwError('')
   }
 
   // Opening a ticket from search, the dashboard, or a vehicle row:
@@ -303,16 +348,25 @@ export default function App() {
     if (returnTab) setReturnTab(null)
   }
 
-  async function runSearchFor(q) {
+  const EMPTY_SEARCH_FILTERS = { type: '', status: '', customerId: '', customerType: '', salespersonId: '', from: '', to: '' }
+  // A NEW search (header box, autocomplete pick) starts with clean
+  // filters (bug hunt M-31: last search's filters silently hid tied
+  // tickets, and the Retail/Fleet filter could remove the very
+  // customer autocomplete just suggested). Only the search page's
+  // own Apply-filters re-run keeps them.
+  async function runSearchFor(q, { keepFilters = false } = {}) {
     const query = String(q || '').trim()
     if (!query) return
+    const filters = keepFilters ? searchFilters : EMPTY_SEARCH_FILTERS
+    if (!keepFilters) setSearchFilters(EMPTY_SEARCH_FILTERS)
     setSearchQuery(query)
     setSearching(true)
     setError('')
     setSearchSuggestOpen(false)
+    setSearchHi(-1)
     setReturnTab(null)
     try {
-      setSearchResults(await globalSearch(query, data, searchFilters))
+      setSearchResults(await globalSearch(query, data, filters))
       setTab('search')
     } catch (err) {
       setError(err.message || 'Search failed.')
@@ -324,6 +378,9 @@ export default function App() {
   async function runSearch(e) {
     e?.preventDefault()
     await runSearchFor(searchQuery)
+  }
+  async function applySearchFilters() {
+    await runSearchFor(searchQuery, { keepFilters: true })
   }
 
   // Complete & bill from a search result row (Nov 25): the same two
@@ -375,7 +432,10 @@ export default function App() {
   // starting-with first — click one to search that customer (their
   // quotes, invoices, and vehicles come up with them).
   const [searchSuggestOpen, setSearchSuggestOpen] = useState(false)
-  const [searchHi, setSearchHi] = useState(0)
+  // M-34: -1 = nothing highlighted. Enter searches what was TYPED;
+  // a suggestion is picked only after arrowing to it (or clicking).
+  // Highlight index == suggestions.length is the "all results" row.
+  const [searchHi, setSearchHi] = useState(-1)
   const searchSuggestions = useMemo(() => {
     const q = searchQuery.trim().toLowerCase()
     if (q.length < 2) return []
@@ -552,13 +612,14 @@ export default function App() {
             <input
               className="searchbox"
               value={searchQuery}
-              onChange={(e) => { setSearchQuery(e.target.value); setSearchSuggestOpen(true); setSearchHi(0) }}
-              onFocus={() => { setSearchSuggestOpen(true); setSearchHi(0) }}
+              onChange={(e) => { setSearchQuery(e.target.value); setSearchSuggestOpen(true); setSearchHi(-1) }}
+              onFocus={() => { setSearchSuggestOpen(true); setSearchHi(-1) }}
               onKeyDown={(e) => {
-                if (e.key === 'ArrowDown') { e.preventDefault(); setSearchSuggestOpen(true); setSearchHi((h) => Math.min(h + 1, searchSuggestions.length - 1)) }
-                else if (e.key === 'ArrowUp') { e.preventDefault(); setSearchHi((h) => Math.max(h - 1, 0)) }
-                else if (e.key === 'Enter' && searchSuggestOpen && searchSuggestions[searchHi]) { e.preventDefault(); runSearchFor(searchSuggestions[searchHi].company) }
-                else if (e.key === 'Escape') { setSearchSuggestOpen(false) }
+                if (e.key === 'ArrowDown') { e.preventDefault(); setSearchSuggestOpen(true); setSearchHi((h) => Math.min(h + 1, searchSuggestions.length)) }
+                else if (e.key === 'ArrowUp') { e.preventDefault(); setSearchHi((h) => Math.max(h - 1, -1)) }
+                else if (e.key === 'Enter' && searchSuggestOpen && searchHi >= 0 && searchHi < searchSuggestions.length) { e.preventDefault(); runSearchFor(searchSuggestions[searchHi].company) }
+                else if (e.key === 'Enter' && searchSuggestOpen && searchHi === searchSuggestions.length) { e.preventDefault(); runSearchFor(searchQuery) }
+                else if (e.key === 'Escape') { setSearchSuggestOpen(false); setSearchHi(-1) }
               }}
               placeholder="Search customers, VIN (full / last 6 / last 8), fleet/unit, quote, invoice, PO…"
               aria-label="Global search"
@@ -578,8 +639,9 @@ export default function App() {
                   </div>
                 ))}
                 <div
-                  className="combo-item"
+                  className={`combo-item${searchHi === searchSuggestions.length ? ' active' : ''}`}
                   onMouseDown={(e) => { e.preventDefault(); runSearchFor(searchQuery) }}
+                  onMouseEnter={() => setSearchHi(searchSuggestions.length)}
                 >
                   Search for “{searchQuery.trim()}” — all results
                 </div>
@@ -598,7 +660,7 @@ export default function App() {
               <h1 style={{ margin: 0 }}>Dashboard</h1>
               <button className="btn" onClick={() => { setNewInvoiceSignal((n) => n + 1); setTab('invoices') }}>+ New invoice</button>
             </div>
-            <p className="muted">Quotes and invoices are live. Receivables, payables, and reports arrive in Phases 3–4.</p>
+            <p className="muted">Quotes, invoices, receivables, payables, and reports — the whole shop in one place.</p>
             <div className="stat-strip">
               <button type="button" className="stat" onClick={() => setTab('customers')} title="Open Customers"><span className="num">{data.customers.length}</span><span className="label">Customers</span></button>
               <button type="button" className="stat" onClick={() => setTab('vehicles')} title="Open Vehicles"><span className="num">{data.vehicles.length}</span><span className="label">Vehicles</span></button>
@@ -679,7 +741,7 @@ export default function App() {
               </select>
               <select value={searchFilters.status} onChange={(e) => setSearchFilters({ ...searchFilters, status: e.target.value })}>
                 <option value="">Any status</option>
-                {['Open', 'Lost', 'Issued', 'Billed', 'Partially Paid', 'Paid', 'Void'].map((s) => <option key={s}>{s}</option>)}
+                {['Open', 'Lost', 'Draft', 'Issued', 'Billed', 'Partially Paid', 'Paid', 'Void'].map((s) => <option key={s}>{s}</option>)}
               </select>
               <ComboBox
                 value={searchFilters.customerId}
@@ -704,7 +766,7 @@ export default function App() {
               </select>
               <input type="date" value={searchFilters.from} onChange={(e) => setSearchFilters({ ...searchFilters, from: e.target.value })} aria-label="From date" />
               <input type="date" value={searchFilters.to} onChange={(e) => setSearchFilters({ ...searchFilters, to: e.target.value })} aria-label="To date" />
-              <button className="btn secondary" onClick={runSearch}>Apply filters</button>
+              <button className="btn secondary" onClick={applySearchFilters}>Apply filters</button>
             </div>
           <div className="result-group">
             <h3>Tickets ({(searchResults.tickets || []).length})</h3>
@@ -747,6 +809,24 @@ export default function App() {
                   <div className="result-meta">{c.payment_terms}{c.tax_exempt ? ' · Tax exempt' : ''}</div>
                 </div>
                 <button className="btn secondary" onClick={() => { openCustomerProfile(c.id); setTab('customers') }}>Open</button>
+              </div>
+            ))}
+          </div>
+          {/* L-15: contact matches render as their own group — a person
+              match with no tickets used to show "No customers matched." */}
+          <div className="result-group">
+            <h3>People ({(searchResults.contacts || []).length})</h3>
+            {(searchResults.contacts || []).length === 0 && <p className="muted">No people matched.</p>}
+            {(searchResults.contacts || []).length > SEARCH_RENDER_CAP && (
+              <p className="muted small">Showing {SEARCH_RENDER_CAP} of {(searchResults.contacts || []).length} — narrow the search to see the rest.</p>
+            )}
+            {(searchResults.contacts || []).slice(0, SEARCH_RENDER_CAP).map((ct) => (
+              <div key={ct.id} className="result-row">
+                <div>
+                  <div className="result-title"><strong>{ct.name}</strong>{ct.is_primary ? <span className="pill">Primary</span> : ''}</div>
+                  <div className="result-meta">{customerName(ct.customer_id)}{ct.title ? ` · ${ct.title}` : ''}{ct.phone ? ` · ${formatPhone(ct.phone)}` : ''}{ct.email ? ` · ${ct.email}` : ''}</div>
+                </div>
+                <button className="btn secondary" onClick={() => { openCustomerProfile(ct.customer_id, ct.id); setTab('customers') }}>Open</button>
               </div>
             ))}
           </div>
@@ -953,7 +1033,7 @@ export default function App() {
                               <td>{c.tax_exempt ? 'Exempt' : 'Taxable'}</td>
                               <td>{pc ? <>{pc.name}{pc.phone ? ` · ${formatPhone(pc.phone)}` : ''}</> : '—'}</td>
                               <td>{data.vehicles.filter((v) => v.customer_id === c.id).length}</td>
-                              <td>{open.count > 0 ? <>{open.count}{isAdmin ? ` · ${money(open.balance)}` : ''}</> : '—'}</td>
+                              <td>{open.count > 0 ? <>{open.count}{isAdmin ? ` · $${money(open.balance)}` : ''}</> : '—'}</td>
                               <td><button className="btn secondary" onClick={() => openCustomerProfile(c.id)}>Open</button></td>
                             </tr>
                           )

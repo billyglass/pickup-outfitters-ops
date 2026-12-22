@@ -310,9 +310,9 @@ export default function Reports({ data, today, userId, onOpenInvoice, onOpenCust
         ))}
         {period === 'custom' && (
           <>
-            <input type="date" value={customStart} onChange={(e) => setCustomStart(e.target.value)} aria-label="Custom start date" style={{ width: 'auto' }} />
+            <input type="date" value={customStart} onChange={(e) => { setCustomStart(e.target.value); setDrill(null) }} aria-label="Custom start date" style={{ width: 'auto' }} />
             <span className="muted">to</span>
-            <input type="date" value={customEnd} onChange={(e) => setCustomEnd(e.target.value)} aria-label="Custom end date" style={{ width: 'auto' }} />
+            <input type="date" value={customEnd} onChange={(e) => { setCustomEnd(e.target.value); setDrill(null) }} aria-label="Custom end date" style={{ width: 'auto' }} />
           </>
         )}
       </div>
@@ -510,11 +510,12 @@ export default function Reports({ data, today, userId, onOpenInvoice, onOpenCust
            ...(byMethod.refunds.count ? [['Refunds', byMethod.refunds.count, amt(-byMethod.refunds.total)]] : []),
            ['NET COLLECTED', '', amt(byMethod.net)],
            ...(byMethod.creditApplied.count ? [['Credit applied (not counted)', byMethod.creditApplied.count, amt(byMethod.creditApplied.total)]] : []),
+           ...(byMethod.priorImport.count ? [['Prior payments in QuickBooks (not counted)', byMethod.priorImport.count, amt(byMethod.priorImport.total)]] : []),
            ...(byMethod.voidPayments.count ? [['Payments on void invoices (not counted)', byMethod.voidPayments.count, amt(byMethod.voidPayments.total)]] : [])]),
-          byMethod.rows.length === 0 && byMethod.refunds.count === 0 && byMethod.creditApplied.count === 0 && byMethod.voidPayments.count === 0)}
+          byMethod.rows.length === 0 && byMethod.refunds.count === 0 && byMethod.creditApplied.count === 0 && byMethod.voidPayments.count === 0 && byMethod.priorImport.count === 0)}
       >
-        <p className="muted small">Money actually received in the period, by the method it arrived — including anything left on account as unapplied credit. Credit applied is its own non-cash line and never counts (it was counted when the money arrived); payments on void invoices are flagged and excluded. Net collected reconciles with the Payments tab and End of Day for the same dates. Click a method for the money behind it.</p>
-        {byMethod.rows.length === 0 && byMethod.refunds.count === 0 && byMethod.creditApplied.count === 0 && byMethod.voidPayments.count === 0 ? (
+        <p className="muted small">Money actually received in the period, by the method it arrived — including anything left on account as unapplied credit. Credit applied is its own non-cash line and never counts (it was counted when the money arrived); prior payments already collected in QuickBooks and payments on void invoices are flagged and excluded. Net collected reconciles with the Payments tab and End of Day for the same dates. Click a method for the money behind it.</p>
+        {byMethod.rows.length === 0 && byMethod.refunds.count === 0 && byMethod.creditApplied.count === 0 && byMethod.voidPayments.count === 0 && byMethod.priorImport.count === 0 ? (
           <p className="muted">No payments taken in this period yet.</p>
         ) : (
           <div className="table-scroll">
@@ -544,6 +545,17 @@ export default function Reports({ data, today, userId, onOpenInvoice, onOpenCust
                     </td>
                     <td className="num">{byMethod.creditApplied.count}</td>
                     <td className="num">${money(byMethod.creditApplied.total)}</td>
+                  </tr>
+                )}
+                {byMethod.priorImport.count > 0 && (
+                  <tr>
+                    <td>
+                      <button type="button" className="metric-link" title="See the prior QuickBooks payments behind this number" onClick={() => drillPayments('payments', 'prior-import', `Prior payments in QuickBooks — $${money(byMethod.priorImport.total)} (not counted)`, byMethod.priorImport.items, 'Prior payments (not counted)')}>
+                        Prior payments in QuickBooks (not counted)
+                      </button>
+                    </td>
+                    <td className="num">{byMethod.priorImport.count}</td>
+                    <td className="num">${money(byMethod.priorImport.total)}</td>
                   </tr>
                 )}
                 {byMethod.voidPayments.count > 0 && (

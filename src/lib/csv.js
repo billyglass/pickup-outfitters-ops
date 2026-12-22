@@ -54,7 +54,16 @@ export function rowsToObjects(rows) {
 }
 
 export function csvEscape(value) {
-  const s = String(value ?? '')
+  let s = String(value ?? '')
+  // Formula injection (bug hunt L-8): a cell starting with =, +, -, @,
+  // tab, or CR is executed as a formula when the export opens in Excel
+  // — a customer named "=2+2" or a memo crafted to run a command must
+  // stay text. Prefix with an apostrophe (Excel shows the text, hides
+  // the quote). Plain numbers are exempt: "-42.50" is a refund amount,
+  // not a formula, and must stay numeric for summing.
+  if (/^[=+\-@\t\r]/.test(s) && !/^-?\d+(\.\d+)?$/.test(s.trim())) {
+    s = `'${s}`
+  }
   return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s
 }
 
@@ -63,7 +72,9 @@ export function downloadCsv(filename, headers, rows) {
     headers.map(csvEscape).join(','),
     ...rows.map((r) => r.map(csvEscape).join(',')),
   ]
-  const blob = new Blob([lines.join('\n')], { type: 'text/csv' })
+  // UTF-8 BOM (L-8): without it Excel reads the file as ANSI and
+  // non-ASCII names (José, Müller) garble.
+  const blob = new Blob(['\uFEFF' + lines.join('\n')], { type: 'text/csv;charset=utf-8' })
   const a = document.createElement('a')
   a.href = URL.createObjectURL(blob)
   a.download = filename

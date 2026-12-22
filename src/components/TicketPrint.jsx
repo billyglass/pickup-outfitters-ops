@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useLayoutEffect, useRef, useState } from 'react'
 import { money, computeTotals, lineTotal, laborAmount, fmtDate, roundCents, printSpacerHeight, displayInvoiceStatus, printDueDate, meaningfulLines, normalizedQuantity, ticketDateStr } from '../lib/tickets.js'
 import { formatPhone } from '../lib/phones.js'
 
@@ -55,18 +55,29 @@ export default function TicketPrint({ kind, ticket, lines, customer, vehicle, sa
   const contactName = snapCustomer.contact_name || ''
   // Bottom-anchored totals (Nov 24): Chrome print does not grow a flex
   // spacer, so the spacer gets an explicit pixel height, measured here
-  // from the content above and below it (same fonts/sizes as print).
+  // from the content above and below it. M-39: measure at PRINT
+  // geometry, not screen geometry — the screen doc is 736px of content
+  // with roomier bottom margins, the printed page is 720px (7.5in)
+  // with tightened ones, and measuring the screen version left the
+  // totals floating above the page bottom. A measuring class puts the
+  // doc at print width/padding/margins for one synchronous layout
+  // pass (before paint, so nothing flickers), then comes off.
   // The height is passed as a CSS variable and only used in @media print
   // — on screen the spacer still flexes into the 900px min-height doc.
   // A ticket too long for one page measures a 0 spacer and the totals
   // flow after the last line, as before.
+  const docRef = useRef(null)
   const topRef = useRef(null)
   const bottomRef = useRef(null)
   const [spacerH, setSpacerH] = useState(0)
-  useEffect(() => {
+  useLayoutEffect(() => {
     const measure = () => {
+      const doc = docRef.current
+      if (!doc) return
+      doc.classList.add('print-measuring')
       const top = topRef.current ? topRef.current.scrollHeight : 0
       const bottom = bottomRef.current ? bottomRef.current.scrollHeight : 0
+      doc.classList.remove('print-measuring')
       setSpacerH(printSpacerHeight(top, bottom))
     }
     measure()
@@ -88,7 +99,7 @@ export default function TicketPrint({ kind, ticket, lines, customer, vehicle, sa
         {onEdit && canEdit && <button className="btn secondary" type="button" onClick={onEdit}>Edit</button>}
         <button className="btn secondary" type="button" onClick={onClose}>Close</button>
       </div>
-      <div className="print-doc" style={{ '--print-spacer-h': spacerH + 'px' }}>
+      <div className="print-doc" ref={docRef} style={{ '--print-spacer-h': spacerH + 'px' }}>
         <div ref={topRef}>
         <div className="print-header">
           <div>

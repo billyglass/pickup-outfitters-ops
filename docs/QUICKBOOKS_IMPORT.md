@@ -134,9 +134,13 @@ Customer, Invoice No, Date, Due Date, Terms, Amount, Open Balance, Memo
   owed. If part was already collected in QuickBooks, the invoice comes
   in **Partially Paid** with one "Prior payments imported from
   QuickBooks" payment row for the difference. If nothing was collected,
-  it comes in **Billed**.
+  it comes in **Billed**. That prior-payment row only makes the balance
+  right — it is **not** counted as money collected here (the cash
+  arrived in QuickBooks, before this app), so the Payments tab, End of
+  Day, and Reports never claim it as a collection. It is flagged
+  "prior payment — collected in QuickBooks" wherever it appears.
 - `Due Date` — optional; blank means invoice date + terms. COD invoices
-  get no due date.
+  never get a due date, even if the file carries one.
 - `Terms` — optional; blank means the customer's profile terms, else
   Net 30.
 - `Memo` — becomes the invoice's single line description (tax is
@@ -230,6 +234,10 @@ QBO's columns are recognized as-is:
 | Payment Terms / Terms | Terms |
 | EIN / Tax ID | Tax ID |
 | Track 1099 / 1099 | 1099 |
+
+If the export packs the whole address into one cell
+(`123 Main St, St. Ann, MO 63074`) with no separate City/State/ZIP
+columns, the import splits it into street, city, state, and ZIP for you.
 
 A vendor whose name already exists here (active or inactive) is flagged
 in the preview and unchecked by default — importing the same file twice

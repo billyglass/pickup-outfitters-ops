@@ -55,6 +55,31 @@ export default function CustomerForm({ initial, contacts: initialContacts, addre
     setAddresses((as) => as.map((a, idx) => (idx === i ? { ...a, ...patch } : a)))
     setStatus('unsaved')
   }
+  // L-5: pick the primary contact/address (exactly one) and remove
+  // rows — before, primary was whatever import set and a wrong contact
+  // could never come off.
+  function makePrimaryContact(i) {
+    setContacts((cs) => cs.map((c, idx) => ({ ...c, is_primary: idx === i })))
+    setStatus('unsaved')
+  }
+  function makePrimaryAddress(i) {
+    setAddresses((as) => as.map((a, idx) => ({ ...a, is_primary: idx === i })))
+    setStatus('unsaved')
+  }
+  function removeContact(i) {
+    setContacts((cs) => (cs.length > 1 ? cs.filter((_, idx) => idx !== i) : [emptyContact()]))
+    setStatus('unsaved')
+  }
+  function removeAddress(i) {
+    setAddresses((as) => (as.length > 1 ? as.filter((_, idx) => idx !== i) : [emptyAddress()]))
+    setStatus('unsaved')
+  }
+  // L-7: a non-standard imported terms value ("Net 45") stays in the
+  // dropdown instead of displaying blank and being one touch from COD.
+  const termsOptions = ['Due on receipt', 'Net 15', 'Net 30', 'Net 60', 'COD']
+  if (customer.payment_terms && !termsOptions.includes(customer.payment_terms)) {
+    termsOptions.unshift(customer.payment_terms)
+  }
 
   return (
     <form className="card" onSubmit={save}>
@@ -78,11 +103,7 @@ export default function CustomerForm({ initial, contacts: initialContacts, addre
         <div>
           <label htmlFor="cf-terms">Payment terms</label>
           <select id="cf-terms" value={customer.payment_terms || 'COD'} onChange={(e) => markDirty({ payment_terms: e.target.value })}>
-            <option>Due on receipt</option>
-            <option>Net 15</option>
-            <option>Net 30</option>
-            <option>Net 60</option>
-            <option>COD</option>
+            {termsOptions.map((t) => <option key={t}>{t}</option>)}
           </select>
         </div>
       </div>
@@ -154,6 +175,12 @@ export default function CustomerForm({ initial, contacts: initialContacts, addre
             <label>Email</label>
             <input type="email" value={c.email || ''} onChange={(e) => updateContact(i, { email: e.target.value })} />
           </div>
+          <div className="row" style={{ gap: 16, alignItems: 'center' }}>
+            <label style={{ margin: 0 }}>
+              <input type="radio" name="cf-primary-contact" style={{ width: 'auto' }} checked={!!c.is_primary} onChange={() => makePrimaryContact(i)} /> Primary contact
+            </label>
+            <button type="button" className="btn secondary small" onClick={() => removeContact(i)}>Remove contact</button>
+          </div>
         </div>
       ))}
       <button type="button" className="btn secondary" onClick={() => setContacts([...contacts, emptyContact()])}>+ Add contact</button>
@@ -184,6 +211,12 @@ export default function CustomerForm({ initial, contacts: initialContacts, addre
           <div>
             <label>ZIP</label>
             <input value={a.zip || ''} onChange={(e) => updateAddress(i, { zip: e.target.value })} />
+          </div>
+          <div className="row" style={{ gap: 16, alignItems: 'center' }}>
+            <label style={{ margin: 0 }}>
+              <input type="radio" name="cf-primary-address" style={{ width: 'auto' }} checked={!!a.is_primary} onChange={() => makePrimaryAddress(i)} /> Primary address
+            </label>
+            <button type="button" className="btn secondary small" onClick={() => removeAddress(i)}>Remove address</button>
           </div>
         </div>
       ))}

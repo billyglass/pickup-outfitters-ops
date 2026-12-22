@@ -12,13 +12,27 @@ export async function getSession() {
   return data.session ?? null
 }
 
+// Returns the profile row, or null when there is no row for this
+// login. A missing row and a deactivated row are different problems
+// (bug hunt L-2) — callers that need to tell them apart use
+// requireActiveProfile, which reads the row itself.
 export async function getProfile(userId) {
   if (!supabaseConfigured || !userId) return null
-  const { data, error } = await supabase
-    .from('profiles')
+  // profiles_read masks email/mfa/chat-seen for other people
+  // (migration 036, M-10); for your own row it returns everything.
+  // Pre-migration the view doesn't exist — fall back to the table.
+  let { data, error } = await supabase
+    .from('profiles_read')
     .select('*')
     .eq('id', userId)
     .single()
+  if (error && (error.code === 'PGRST205' || error.code === '42P01')) {
+    ;({ data, error } = await supabase
+      .from('profiles')
+      .select('*')
+      .eq('id', userId)
+      .single())
+  }
   if (error) return null
   return data
 }
@@ -49,13 +63,19 @@ export async function updatePassword(newPassword) {
   return data
 }
 
-// Sends a password-reset email. The link returns to the live app (not
-// localhost) so it works on a phone. The app shows the Set-password screen
-// when that link lands (see isInviteOrRecoveryCallback).
+// Sends a password-reset email. The link returns to THIS app's origin
+// (bug hunt L-19 — it was hardcoded to the production domain, which
+// breaks silently if the domain ever moves). Requesting the reset
+// from the live app gives the live origin, so it still works on a
+// phone. The app shows the Set-password screen when that link lands
+// (see isInviteOrRecoveryCallback).
 export async function requestPasswordReset(email) {
   if (!supabaseConfigured) throw new Error('Supabase is not connected.')
+  const origin = typeof window !== 'undefined' && window.location?.origin
+    ? window.location.origin
+    : 'https://pickup-outfitters-ops.vercel.app'
   const { data, error } = await supabase.auth.resetPasswordForEmail(email.trim(), {
-    redirectTo: 'https://pickup-outfitters-ops.vercel.app/',
+    redirectTo: `${origin}/`,
   })
   if (error) throw error
   return data
@@ -79,13 +99,16 @@ export function clearAuthHash() {
   window.history.replaceState(null, '', window.location.pathname + window.location.search)
 }
 
-// Throws if the profile is missing or deactivated. RLS also blocks data
-// for deactivated users, so this is a second, user-visible check.
+// Throws if the profile is missing or deactivated — with different
+// messages for each (L-2), and signs the session out either way so a
+// refresh doesn't loop back into a half-signed-in state (L-20). RLS
+// also blocks data for deactivated users; this is the visible check.
 export async function requireActiveProfile(user) {
   const profile = await getProfile(user.id)
   if (!profile) {
+    await supabase.auth.signOut()
     throw new Error(
-      'No profile found for this login. An Admin must create a profiles row for this user (see README.md).'
+      'This login has no shop profile yet. An Admin must add you before you can sign in (see README.md).'
     )
   }
   if (!profile.active) {

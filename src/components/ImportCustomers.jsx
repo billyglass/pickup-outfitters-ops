@@ -15,6 +15,7 @@ export default function ImportCustomers({ existingCustomers, existingContacts, u
   const [success, setSuccess] = useState('')
   const [busy, setBusy] = useState(false)
   const [fileName, setFileName] = useState('')
+  const [failures, setFailures] = useState([])
 
   // Duplicate = same company/phone/email as an existing record OR as
   // an earlier row in this same file (H-21 — two identical Company
@@ -27,9 +28,13 @@ export default function ImportCustomers({ existingCustomers, existingContacts, u
 
   async function onFile(e) {
     const file = e.target.files?.[0]
+    // L-9: clear the input so picking the SAME file again (after
+    // fixing it) fires onChange instead of doing nothing.
+    e.target.value = ''
     if (!file) return
     setError('')
     setSuccess('')
+    setFailures([])
     setFileName(file.name)
     const text = await file.text()
     const parsed = rowsToObjects(parseCsv(text))
@@ -55,10 +60,17 @@ export default function ImportCustomers({ existingCustomers, existingContacts, u
     }
     setBusy(true)
     setError('')
+    setFailures([])
     try {
-      const created = await store.importCustomers(chosen)
-      setSuccess(`Imported ${created.length} customer${created.length === 1 ? '' : 's'}.`)
+      // M-28: per-row results — one bad row no longer stops the batch
+      // mid-file with the rest silently missing.
+      const results = await store.importCustomers(chosen)
+      const ok = results.filter((r) => r.ok)
+      const bad = results.filter((r) => !r.ok)
+      setSuccess(`Imported ${ok.length} customer${ok.length === 1 ? '' : 's'}${bad.length ? `; ${bad.length} row${bad.length === 1 ? '' : 's'} failed (below) — fix and re-import just those.` : '.'}`)
+      setFailures(bad)
       setRows([])
+      setFileName('')
       onImported()
     } catch (err) {
       setError(err.message || 'Import failed.')
@@ -91,6 +103,13 @@ export default function ImportCustomers({ existingCustomers, existingContacts, u
       </p>
       {error && <div className="error">{error}</div>}
       {success && <div className="success">{success}</div>}
+      {failures.length > 0 && (
+        <div className="error">
+          {failures.map((f, i) => (
+            <div key={i}>{f.company || '(no company)'}: {f.error}</div>
+          ))}
+        </div>
+      )}
       {rows.length > 0 && (
         <>
           <p className="small">

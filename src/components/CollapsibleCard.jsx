@@ -17,21 +17,25 @@
 // CollapsibleCard — they use useCollapsed + CollapseButton directly,
 // with the button inside the h3 (h3 as a flex row), so the band CSS
 // still applies. Same hook, same button, same persistence.
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useState } from 'react'
 import { readCollapsedMap, writeCollapsedMap, isCardCollapsed, withCardCollapsed, COLLAPSED_FALLBACK_USER } from '../lib/collapse.js'
 
 export function useCollapsed(userId, cardId) {
   const key = userId || COLLAPSED_FALLBACK_USER
-  const [collapsed, setCollapsed] = useState(() => isCardCollapsed(readCollapsedMap(), key, cardId))
-  // The user id arrives after sign-in (App mounts with user null) — re-read
-  // the stored state when the key changes, so the right person's
-  // preferences load instead of the shared fallback's.
-  useEffect(() => {
-    setCollapsed(isCardCollapsed(readCollapsedMap(), key, cardId))
-  }, [key, cardId])
+  // L-18: track which user the state belongs to; when the user
+  // changes, derive the new user's stored state during render instead
+  // of one frame later in an effect (no flash of the last person's
+  // collapsed cards on a shared computer).
+  const [state, setState] = useState(() => ({
+    key,
+    collapsed: isCardCollapsed(readCollapsedMap(), key, cardId),
+  }))
+  const collapsed = state.key === key
+    ? state.collapsed
+    : isCardCollapsed(readCollapsedMap(), key, cardId)
   const toggle = useCallback(() => {
     const next = !collapsed
-    setCollapsed(next)
+    setState({ key, collapsed: next })
     writeCollapsedMap(withCardCollapsed(readCollapsedMap(), key, cardId, next))
   }, [collapsed, key, cardId])
   return { collapsed, toggle }

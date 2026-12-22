@@ -572,7 +572,14 @@ export default function TicketForm({
           Pick the customer above, check the line, then Save. A new number is assigned on save.
         </div>
       )}
-      {readOnly && <div className="warn">This ticket is locked for editing ({displayInvoiceStatus(formInitial?.status)}{formInitial?.accounting_period_closed ? ' · closed period' : ''}). {isAdmin ? 'Admin: you can still correct it — the change is logged.' : 'Ask an Admin to correct it.'}</div>}
+      {readOnly && (
+        <div className="warn">
+          {/* L-4: say what is actually true for this ticket. */}
+          {formInitial?.status === 'Void'
+            ? 'This invoice is void — it is locked for everyone, Admin included. Write a new invoice if the work still needs billing.'
+            : <>This ticket is locked for editing ({displayInvoiceStatus(formInitial?.status)}{formInitial?.accounting_period_closed ? ' · closed period' : ''}). {isAdmin ? 'Admin: you can still correct it — the change is logged.' : 'Ask an Admin to correct it.'}</>}
+        </div>
+      )}
       {isQuote && formInitial?.converted_invoice_id && (
         <div className="warn"><strong>This quote was converted to an invoice.</strong> Editing the quote here does not change the invoice — make corrections on the invoice itself.</div>
       )}
@@ -731,7 +738,8 @@ export default function TicketForm({
             <div>
               <label>Terms</label>
               <select value={walkIn ? 'COD' : (ticket.payment_terms || 'COD')} disabled={readOnly || walkIn} onChange={(e) => patch({ payment_terms: e.target.value }, { recomputeDates: true })}>
-                {TERMS.map((t) => <option key={t}>{t}</option>)}
+                {/* L-7: keep a non-standard imported terms value visible. */}
+                {(ticket.payment_terms && !TERMS.includes(ticket.payment_terms) ? [ticket.payment_terms, ...TERMS] : TERMS).map((t) => <option key={t}>{t}</option>)}
               </select>
             </div>
             {isQuote && (

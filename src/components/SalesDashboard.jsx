@@ -75,10 +75,10 @@ export default function SalesDashboard({ data, today, userId, onOpenTicket, onOp
         ))}
       </CollapsibleCard>
 
-      <CollapsibleCard id="sales-drafts" userId={userId} title={<>Drafts waiting ({m.drafts.length})</>} label="Drafts waiting">
+      <CollapsibleCard id="sales-drafts" userId={userId} title={<>Drafts waiting ({m.drafts.total > m.drafts.items.length ? `${m.drafts.items.length} of ${m.drafts.total}` : m.drafts.total})</>} label="Drafts waiting">
         <p className="muted small">Invoices started but not issued yet — newest first.</p>
-        {m.drafts.length === 0 && <p className="muted">No drafts waiting.</p>}
-        {m.drafts.map((inv) => (
+        {m.drafts.total === 0 && <p className="muted">No drafts waiting.</p>}
+        {m.drafts.items.map((inv) => (
           <TicketRow
             key={inv.id}
             left={<><strong>{ticketCustomerName(inv, data.customers)}</strong> · {inv.number} · {salespersonNamesOf(inv, data.profiles)} · {fmtDate(inv.created_at)}</>}
@@ -127,10 +127,10 @@ export default function SalesDashboard({ data, today, userId, onOpenTicket, onOp
         <button type="button" className="btn secondary small" style={{ marginTop: 8 }} onClick={onOpenProducts}>Browse products →</button>
       </CollapsibleCard>
 
-      <CollapsibleCard id="sales-flagged" userId={userId} title={<>Customers to know about ({m.flagged.length})</>} label="Customers to know about">
+      <CollapsibleCard id="sales-flagged" userId={userId} title={<>Customers to know about ({m.flagged.total > m.flagged.items.length ? `${m.flagged.items.length} of ${m.flagged.total}` : m.flagged.total})</>} label="Customers to know about">
         <p className="muted small">Flagged customers — check the note before writing them up.</p>
-        {m.flagged.length === 0 && <p className="muted">No flagged customers.</p>}
-        {m.flagged.map((c) => (
+        {m.flagged.total === 0 && <p className="muted">No flagged customers.</p>}
+        {m.flagged.items.map((c) => (
           <div key={c.id} className="row-between zebra-row" style={{ borderTop: '1px solid #eee', padding: '8px 0' }}>
             <span>
               <button type="button" className="metric-link" onClick={() => onOpenCustomer(c.id)} title="Open customer profile"><strong>{c.company}</strong></button>

@@ -156,6 +156,20 @@ function invoicesRead() {
 function ticketReadSource(kind) {
   return kind === 'invoice' ? (invoicesReadSource || 'invoices_read') : 'quotes'
 }
+// Profile reads (bug hunt M-10, migration 036): profiles_read masks
+// email / mfa_enrolled / chat_seen_at for everyone except Admin and
+// the profile's owner — Sales need names + roles for pickers and
+// chat, not staff emails or MFA state. Same deploy-window fallback
+// as invoices_read: until 036 runs, read the base table.
+let profilesReadSource = null // 'profiles_read' | 'profiles', resolved once
+async function ensureProfilesReadSource() {
+  if (profilesReadSource) return profilesReadSource
+  const { error } = await supabase.from('profiles_read').select('id').limit(1)
+  const missing = error && (error.code === 'PGRST205' || error.code === '42P01' ||
+    /Could not find the table|does not exist/i.test(error.message || ''))
+  profilesReadSource = missing ? 'profiles' : 'profiles_read'
+  return profilesReadSource
+}
 // Legacy write paths RETURNING safe columns come back without
 // cost_of_goods/due_date keys; merge the masked nulls so the row shape
 // matches a view read.
@@ -204,6 +218,7 @@ function withLocalCreditSeq(credit) {
 
 async function sbLoad() {
   await ensureInvoicesReadSource()
+  await ensureProfilesReadSource()
   // Every table pages past PostgREST's silent 1,000-row cap (H-27),
   // each with a unique id tiebreaker so pages can't skip/duplicate
   // rows when the display sort ties (line sort_order repeats on every
@@ -227,13 +242,10 @@ async function sbLoad() {
       // cannot read product_costs (still Admin-only RLS), so costs just
       // show blank instead of breaking the whole load.
       sbFetchAll(() => supabase.from('products').select('*').order('name', { ascending: true }).order('id', { ascending: true })),
-      // profiles is select('*') on purpose: the chat_seen_at column
-      // arrives with migration 023, and an explicit column list would
-      // make the whole load fail pre-migration (unknown column). With
-      // '*', pre-migration rows simply lack chat_seen_at and the dot
-      // just shows until the migration runs. profiles has no sensitive
-      // columns, so '*' is safe here.
-      sbFetchAll(() => supabase.from('profiles').select('*').order('id', { ascending: true })),
+      // profiles via profiles_read (M-10): email/mfa/chat-seen masked
+      // for other people; own row complete (chat dot reads own
+      // chat_seen_at from here).
+      sbFetchAll(() => supabase.from(profilesReadSource || 'profiles_read').select('*').order('id', { ascending: true })),
       supabase.rpc('public_settings'),
     ])
   let costByProduct = {}
@@ -327,20 +339,17 @@ async function sbSaveCustomer(customer, contacts, addresses) {
 }
 
 async function sbReplaceChildren(table, fk, customerId, rows) {
-  const { error: delErr } = await supabase.from(table).delete().eq(fk, customerId)
-  if (delErr) throw delErr
-  // Build an explicit payload with ONLY the allowed columns — never id,
-  // version, or timestamps. The old code spread the whole row ({...r, id:
-  // undefined}), and Supabase/PostgREST sent id as null, which violates the
-  // not-null PK: "null value in column id of relation contacts".
-  // Also: a blank row must not count as content just because is_primary=false.
+  // Diff-based replace (bug hunt L-5): rows that keep their id are
+  // updated in place, new rows inserted, removed rows deleted — ids
+  // no longer churn on every save, and a failure mid-way leaves the
+  // untouched rows intact instead of an empty contact list.
   const allowed =
     table === 'contacts'
       ? ['name', 'phone', 'email', 'title', 'is_primary']
       : ['address_type', 'line1', 'line2', 'city', 'state', 'zip', 'is_primary']
   const clean = (rows || [])
     .map((r) => {
-      const o = {}
+      const o = { id: r.id || null }
       for (const k of allowed) o[k] = k === 'is_primary' ? !!r[k] : r[k] || null
       // Contact names are title-cased on save (same rule as the company
       // name) — the import path does not go through here.
@@ -356,10 +365,26 @@ async function sbReplaceChildren(table, fk, customerId, rows) {
         .filter((k) => k !== 'is_primary')
         .some((k) => String(o[k] ?? '').trim() !== '')
     )
-  if (!clean.length) return
-  const payload = clean.map((o) => ({ ...o, [fk]: customerId }))
-  const { error } = await supabase.from(table).insert(payload)
-  if (error) throw error
+  const existing = await sbFetchAll(() => supabase.from(table).select('id').eq(fk, customerId).order('id', { ascending: true }))
+  const existingIds = new Set(existing.map((r) => r.id))
+  const keepIds = new Set()
+  for (const o of clean) {
+    const { id, ...fields } = o
+    if (id && existingIds.has(id)) {
+      keepIds.add(id)
+      const { error } = await supabase.from(table).update(fields).eq('id', id).eq(fk, customerId)
+      if (error) throw error
+    } else {
+      const { error } = await supabase.from(table).insert({ ...fields, [fk]: customerId })
+      if (error) throw error
+    }
+  }
+  // Only pre-existing rows the form no longer carries are deleted.
+  const toDelete = [...existingIds].filter((id) => !keepIds.has(id))
+  if (toDelete.length) {
+    const { error } = await supabase.from(table).delete().in('id', toDelete).eq(fk, customerId)
+    if (error) throw error
+  }
 }
 
 async function sbSaveVehicle(vehicle) {
@@ -2475,6 +2500,15 @@ async function sbReceiveCustomerPayment(customerId, fields, allocations, userId)
     for (const a of rows) invoices.push(await sbRecomputeInvoiceBalance(a.invoice_id))
     return { payments, credit, invoices, remainder }
   } catch (err) {
+    // M-6: this legacy path is not atomic (the RPC is). If allocation
+    // payments already landed, never report a plain "isn't ready" —
+    // say the money IS recorded so nobody re-enters the check.
+    if (payments.length) {
+      throw new Error(
+        `The allocation payments were recorded, but the rest failed: ${err.message || err} ` +
+        'Check the invoices before re-entering anything — do not record this payment again.'
+      )
+    }
     if (isNotReadyError(err)) throw notReadyError(AR_NOT_READY)
     throw err
   }
@@ -3425,6 +3459,10 @@ async function sbImportOpenInvoicesLegacy(rows, userId) {
   // Customers created during this run, by name — two invoices for the
   // same new customer create one customer record, not two.
   const createdCustomers = new Map()
+  // Customers THIS run created and how many imported invoices use
+  // each — a failed row rolls its customer back too when nothing
+  // else landed on it (bug hunt M-25).
+  const createdCustomerUse = new Map()
   for (const row of rows || []) {
     const numberKey = String(row.number || '').trim().toLowerCase()
     if (!numberKey || taken.has(numberKey)) {
@@ -3432,6 +3470,7 @@ async function sbImportOpenInvoicesLegacy(rows, userId) {
       continue
     }
     let invoiceId = null
+    let createdCustomerId = null
     try {
       let customerId = row.customer_id || null
       if (!customerId && row.createCustomer) {
@@ -3451,16 +3490,20 @@ async function sbImportOpenInvoicesLegacy(rows, userId) {
             .single()
           if (custErr) throw custErr
           createdCustomers.set(key, cust)
+          createdCustomerId = cust.id
           customerId = cust.id
         }
       }
       if (!customerId) throw new Error('No customer for this invoice.')
       // Snapshot built the same way a normal ticket save builds it.
-      const [{ data: cust }, { data: contacts }, { data: addresses }] = await Promise.all([
+      // Fetch errors are real failures (M-25) — a null snapshot
+      // inserted silently would print a blank customer forever.
+      const [{ data: cust, error: custFetchErr }, contacts, addresses] = await Promise.all([
         supabase.from('customers').select('*').eq('id', customerId).single(),
-        sbFetchAll(() => supabase.from('contacts').select('*').eq('customer_id', customerId).order('id', { ascending: true })).then((data) => ({ data })),
-        sbFetchAll(() => supabase.from('customer_addresses').select('*').eq('customer_id', customerId).order('id', { ascending: true })).then((data) => ({ data })),
+        sbFetchAll(() => supabase.from('contacts').select('*').eq('customer_id', customerId).order('id', { ascending: true })),
+        sbFetchAll(() => supabase.from('customer_addresses').select('*').eq('customer_id', customerId).order('id', { ascending: true })),
       ])
+      if (custFetchErr || !cust) throw custFetchErr || new Error('Customer record could not be loaded for the invoice snapshot.')
       const amount = roundCents(Number(row.amount) || 0)
       const balance = roundCents(Number(row.balance) || 0)
       const { data: invoice, error: invErr } = await supabase
@@ -3510,15 +3553,34 @@ async function sbImportOpenInvoicesLegacy(rows, userId) {
         if (payErr) throw payErr
       }
       taken.add(numberKey)
+      if (createdCustomers.has(String(row.createCustomer?.company || '').trim().toLowerCase())) {
+        const cid = createdCustomers.get(String(row.createCustomer.company).trim().toLowerCase()).id
+        createdCustomerUse.set(cid, (createdCustomerUse.get(cid) || 0) + 1)
+      }
       results.push({ ok: true, number: row.number, balance, invoiceId })
     } catch (err) {
       // Roll the row back whole — a half-imported invoice (no line, or a
       // balance with no prior-payments row behind it) is worse than a
-      // reported failure Bill can re-run.
+      // reported failure Bill can re-run. The rollback delete's own
+      // error is checked (M-25): if it fails, the result says so
+      // plainly instead of leaving a stuck invoice a re-run would
+      // duplicate-skip without explanation.
+      let rollbackNote = ''
       if (invoiceId) {
-        try { await supabase.from('invoices').delete().eq('id', invoiceId) } catch { /* reported below either way */ }
+        const { error: delErr } = await supabase.from('invoices').delete().eq('id', invoiceId)
+        if (delErr) {
+          rollbackNote = ` Rollback also failed (${delErr.message}) — invoice ${row.number} may be half-imported; delete it manually before re-running.`
+        }
       }
-      results.push({ ok: false, number: row.number || '', balance: row.balance, error: err.message || 'Could not import invoice.' })
+      // A customer created for this row goes too, unless an earlier
+      // row in this run already landed an invoice on it.
+      if (createdCustomerId && !createdCustomerUse.get(createdCustomerId)) {
+        const { error: custDelErr } = await supabase.from('customers').delete().eq('id', createdCustomerId)
+        if (!custDelErr) {
+          for (const [k, v] of createdCustomers) if (v.id === createdCustomerId) createdCustomers.delete(k)
+        }
+      }
+      results.push({ ok: false, number: row.number || '', balance: row.balance, error: (err.message || 'Could not import invoice.') + rollbackNote })
     }
   }
   return results
@@ -3568,11 +3630,14 @@ async function sbImportOpenInvoices(rows, userId) {
         }
       }
       if (customerId && !snapshot) {
-        const [{ data: cust }, { data: contacts }, { data: addresses }] = await Promise.all([
+        // M-25: snapshot fetch errors fail the row visibly — never
+        // import with a silently blank customer snapshot.
+        const [{ data: cust, error: custFetchErr }, contacts, addresses] = await Promise.all([
           supabase.from('customers').select('*').eq('id', customerId).single(),
-          sbFetchAll(() => supabase.from('contacts').select('*').eq('customer_id', customerId).order('id', { ascending: true })).then((data) => ({ data })),
-          sbFetchAll(() => supabase.from('customer_addresses').select('*').eq('customer_id', customerId).order('id', { ascending: true })).then((data) => ({ data })),
+          sbFetchAll(() => supabase.from('contacts').select('*').eq('customer_id', customerId).order('id', { ascending: true })),
+          sbFetchAll(() => supabase.from('customer_addresses').select('*').eq('customer_id', customerId).order('id', { ascending: true })),
         ])
+        if (custFetchErr || !cust) throw custFetchErr || new Error('Customer record could not be loaded for the invoice snapshot.')
         snapshot = customerSnapshot(cust, contacts || [], addresses || [])
       }
       const data = await sbRpc('rpc_import_open_invoice', {
@@ -4669,48 +4734,77 @@ export const store = {
 
   // QuickBooks CSV import: inserts only the rows the Admin selected in the
   // preview. Duplicate detection happens in the preview, not here.
+  // Per-row results (bug hunt M-28), like the vendor/open-balance
+  // imports: one bad row never sinks the file, a contact/address
+  // failure rolls that customer back instead of importing it
+  // "successfully" without them, and the preview reports every row —
+  // so a mid-file failure + retry is visible, not a duplicate trap.
   async importCustomers(rows) {
     if (!supabaseConfigured) {
       const customers = lsRead(LS_CUSTOMERS, [])
       const now = new Date().toISOString()
-      const created = rows.map((r) => ({
-        id: uid(), company: r.Company, customer_type: 'Retail', tax_exempt: /^(y|yes|true|1)$/i.test(r['Tax Exempt'] || ''),
-        payment_terms: r.Terms || 'COD', po_requirements: '',
-        contact_name: r.Contact || r.Company, contact_phone: r.Phone || null, contact_email: r.Email || null,
-        version: 1, created_at: now, updated_at: now,
-      }))
-      lsWrite(LS_CUSTOMERS, [...created, ...customers])
-      return created
-    }
-    const created = []
-    for (const r of rows) {
-      const { data, error } = await supabase
-        .from('customers')
-        .insert({
-          company: r.Company,
-          customer_type: 'Retail',
-          tax_exempt: /^(y|yes|true|1)$/i.test(r['Tax Exempt'] || ''),
-          payment_terms: r.Terms || 'COD',
-        })
-        .select()
-        .single()
-      if (error) throw error
-      if (r.Contact || r.Phone || r.Email) {
-        await supabase.from('contacts').insert({
-          customer_id: data.id, name: r.Contact || r.Company,
-          phone: r.Phone || null, email: r.Email || null, is_primary: true,
-        })
+      const results = []
+      for (const r of rows || []) {
+        if (!String(r.Company || '').trim()) {
+          results.push({ ok: false, company: r.Company || '', error: 'Missing company name.' })
+          continue
+        }
+        const created = {
+          id: uid(), company: r.Company, customer_type: 'Retail', tax_exempt: /^(y|yes|true|1)$/i.test(r['Tax Exempt'] || ''),
+          payment_terms: r.Terms || 'COD', po_requirements: '',
+          contact_name: r.Contact || r.Company, contact_phone: r.Phone || null, contact_email: r.Email || null,
+          version: 1, created_at: now, updated_at: now,
+        }
+        customers.unshift(created)
+        results.push({ ok: true, company: r.Company, customer: created })
       }
-      if (r['Billing Address'] || r['Billing City']) {
-        await supabase.from('customer_addresses').insert({
-          customer_id: data.id, address_type: 'billing',
-          line1: r['Billing Address'] || null, city: r['Billing City'] || null,
-          state: r['Billing State'] || null, zip: r['Billing ZIP'] || null, is_primary: true,
-        })
-      }
-      created.push(data)
+      lsWrite(LS_CUSTOMERS, customers)
+      return results
     }
-    return created
+    const results = []
+    for (const r of rows || []) {
+      let customerId = null
+      try {
+        const { data, error } = await supabase
+          .from('customers')
+          .insert({
+            company: r.Company,
+            customer_type: 'Retail',
+            tax_exempt: /^(y|yes|true|1)$/i.test(r['Tax Exempt'] || ''),
+            payment_terms: r.Terms || 'COD',
+          })
+          .select()
+          .single()
+        if (error) throw error
+        customerId = data.id
+        if (r.Contact || r.Phone || r.Email) {
+          const { error: contactErr } = await supabase.from('contacts').insert({
+            customer_id: data.id, name: r.Contact || r.Company,
+            phone: r.Phone || null, email: r.Email || null, is_primary: true,
+          })
+          if (contactErr) throw contactErr
+        }
+        if (r['Billing Address'] || r['Billing City']) {
+          const { error: addrErr } = await supabase.from('customer_addresses').insert({
+            customer_id: data.id, address_type: 'billing',
+            line1: r['Billing Address'] || null, city: r['Billing City'] || null,
+            state: r['Billing State'] || null, zip: r['Billing ZIP'] || null, is_primary: true,
+          })
+          if (addrErr) throw addrErr
+        }
+        results.push({ ok: true, company: r.Company, customer: data })
+      } catch (err) {
+        // Roll the partial customer back (children cascade) so a
+        // retry after fixing the file doesn't duplicate it.
+        let rollbackNote = ''
+        if (customerId) {
+          const { error: delErr } = await supabase.from('customers').delete().eq('id', customerId)
+          if (delErr) rollbackNote = ` Rollback also failed (${delErr.message}) — check for a partial ${r.Company} record before retrying.`
+        }
+        results.push({ ok: false, company: r.Company || '', error: (err.message || 'Could not import customer.') + rollbackNote })
+      }
+    }
+    return results
   },
 
   // QuickBooks vendor import (Payables tab, Admin-only): writes through

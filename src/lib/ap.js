@@ -88,7 +88,10 @@ export function apAgingSummary(bills, todayStr) {
     }
   }
   const overdue = roundCents(buckets['1-30'] + buckets['31-60'] + buckets['61-90'] + buckets['90+'])
-  return { total, buckets, overdue, dueNext7 }
+  // M-27: overpaid bills are vendor credits — reported beside the
+  // open total and netted into netPayable, never hidden.
+  const credits = vendorCreditBalance(bills)
+  return { total, buckets, overdue, dueNext7, credits, netPayable: roundCents(total - credits) }
 }
 
 // Balance/status derivation for a vendor bill — the mirror of
@@ -151,6 +154,33 @@ export function vendorOpenBalance(bills, vendorId) {
     total = roundCents(total + roundCents(Number(bill.balance_due ?? bill.amount ?? 0)))
   }
   return total
+}
+
+// Vendor credits from overpaid bills (bug hunt M-27): a bill paid past
+// its amount carries a negative balance — money the vendor owes the
+// shop back (or against the next bill). It used to net nowhere: AP
+// totals, vendor history, and vendor spend all overstated what is
+// owed. Void bills never count (voiding after payment is handled by
+// the payments themselves, not a credit). Returns a positive total.
+export function billOverpaymentCredit(bill) {
+  if (!bill || bill.status === 'Void') return 0
+  const bal = roundCents(Number(bill.balance_due ?? bill.amount ?? 0))
+  return bal < 0 ? roundCents(-bal) : 0
+}
+
+export function vendorCreditBalance(bills, vendorId) {
+  let total = 0
+  for (const bill of bills || []) {
+    if (vendorId && bill.vendor_id !== vendorId) continue
+    total = roundCents(total + billOverpaymentCredit(bill))
+  }
+  return total
+}
+
+// Net payable: open bills minus vendor credits — the honest "what we
+// still owe" when an overpayment sits on the books.
+export function vendorNetBalance(bills, vendorId) {
+  return roundCents(vendorOpenBalance(bills, vendorId) - vendorCreditBalance(bills, vendorId))
 }
 
 // Total paid to one vendor in a calendar year — the 1099 number.
