@@ -201,7 +201,7 @@ export default function Quotes({ data, user, profile, isAdmin, settings, onReloa
   // nothing is saved until the user clicks Save, which assigns a new QT-A number.
   function duplicate(q) {
     setEditing(undefined)
-    setDuplicating(duplicateTicket('quote', q, linesOf(q.id), user?.id, settings))
+    setDuplicating(duplicateTicket('quote', q, linesOf(q.id), user?.id, settings, data.customers.find((c) => c.id === q.customer_id) || null))
   }
 
   if (printing) {
@@ -259,7 +259,7 @@ export default function Quotes({ data, user, profile, isAdmin, settings, onReloa
         onConvert={editing && canConvert(editing) ? () => convert(editing, { fromForm: true }) : undefined}
         onCompleteAndBill={editing && canConvert(editing) ? () => completeAndBill(editing, { fromForm: true }) : undefined}
         completeAndBillBusy={editing ? busy === `bill-${editing.id}` : false}
-        onDelete={isAdmin && editing?.status === 'Open' ? () => handleDelete(editing) : undefined}
+        onDelete={isAdmin && editing ? () => handleDelete(editing) : undefined}
       />
     )
   }

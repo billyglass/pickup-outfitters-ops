@@ -232,7 +232,7 @@ export default function Invoices({ data, user, profile, isAdmin, settings, onRel
   // Void / Paid sources are fine to copy; the copy is always a fresh Draft.
   function duplicate(inv) {
     setEditing(undefined)
-    setDuplicating(duplicateTicket('invoice', inv, linesOf(inv.id), user?.id, settings))
+    setDuplicating(duplicateTicket('invoice', inv, linesOf(inv.id), user?.id, settings, data.customers.find((c) => c.id === inv.customer_id) || null))
   }
 
   if (printing) {

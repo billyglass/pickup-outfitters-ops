@@ -18,7 +18,18 @@ import { titleCaseName } from './names.js'
 export const TAX_RATE_DEFAULT = 0.0774
 
 export function roundCents(n) {
-  return Math.round((Number(n) || 0) * 100) / 100
+  const value = Number(n) || 0
+  if (!Number.isFinite(value)) return 0
+  // M-2: decimal half-away-from-zero, matching Postgres numeric(…,2).
+  // Math.round(value * 100) mis-rounds binary float half-cases
+  // (10.075 -> 10.07 in JS, 10.08 in Postgres), so the stored unit
+  // price disagreed with the line total. Shift via the decimal string
+  // instead of binary multiplication.
+  const [mantissa, exponent] = String(value).split('e')
+  const shifted = Number(`${mantissa}e${(Number(exponent) || 0) + 2}`)
+  const rounded = Math.sign(shifted) * Math.round(Math.abs(shifted))
+  const [roundedMantissa, roundedExponent] = String(rounded).split('e')
+  return Number(`${roundedMantissa}e${(Number(roundedExponent) || 0) - 2}`)
 }
 
 export function money(n) {
@@ -50,13 +61,19 @@ export function printSpacerHeight(topH, bottomH) {
 // explicit 0 stays 0. H-2: totals and cleanLinePayload must use this
 // same rule or a priced line can total differently from what saves.
 export function normalizedQuantity(line) {
-  return line?.quantity === '' || line?.quantity == null ? 1 : Number(line.quantity) || 0
+  // M-2: quantity is numeric(10,2) in the DB — round here so totals,
+  // payload, and stored value are the same number.
+  return line?.quantity === '' || line?.quantity == null ? 1 : roundCents(Number(line.quantity) || 0)
+}
+
+export function normalizedUnitPrice(line) {
+  return roundCents(Number(line?.unit_price) || 0)
 }
 
 // Parts amount for a line: qty x unit price. Discount is gone (Nov 18 —
 // Bill doesn't use it) and is ignored if an old line still carries one.
 export function lineTotal(line) {
-  return roundCents(normalizedQuantity(line) * (Number(line.unit_price) || 0))
+  return roundCents(normalizedQuantity(line) * normalizedUnitPrice(line))
 }
 
 // Flat Labor $ amount on a line (optional, blank/0 is fine). Not taxed.
@@ -118,6 +135,8 @@ export function normalizeLineForForm(line) {
   }
   return {
     ...l,
+    quantity: normalizedQuantity(l),
+    unit_price: normalizedUnitPrice(l),
     labor_amount: roundCents(Number(l.labor_amount) || 0),
     discount: 0,
     product_id: null,
@@ -441,6 +460,33 @@ export function printDueDate(ticket) {
   return dueDateFor(ticket.issue_date, ticket.payment_terms)
 }
 
+// M-22: allowed status transitions for setTicketStatus, shared by the
+// local store, the legacy Supabase path, and (mirrored) the RPC.
+// Returns '' when allowed, else a plain-language refusal. Same-status
+// is a no-op for quotes only; re-billing a Billed/Partially Paid
+// invoice through setTicketStatus would restamp its billing clock
+// (billInvoice is the deliberate path, Issued/Partially Paid only).
+export function ticketStatusTransitionError(kind, current, next, ticket = null) {
+  if (kind === 'quote') {
+    if (ticket?.converted_invoice_id) {
+      return 'This quote was converted to an invoice — its status cannot be changed.'
+    }
+    if (current === next) return ''
+    if ((current === 'Open' && next === 'Lost') || (current === 'Lost' && next === 'Open')) return ''
+    return `A quote cannot move from ${current} to ${next}.`
+  }
+  const allowed = {
+    Draft: ['Billed', 'Void'],
+    Issued: ['Billed', 'Void'],
+    Billed: ['Void'],
+    'Partially Paid': ['Void'],
+    Paid: ['Void'],
+    Void: [],
+  }
+  if ((allowed[current] || []).includes(next)) return ''
+  return `An invoice cannot move from ${current} to ${next}.`
+}
+
 // Can this user edit this ticket? The exact rules TicketForm enforces
 // (and the DB invoice_guard backs up): Sales edit Open quotes and Draft /
 // Issued / Billed / Partially Paid invoices. Lost quotes and converted
@@ -541,14 +587,21 @@ export function emptyVehicleFields() {
 // tickets whose snapshot is missing YMM.
 export function vehicleFieldsFromSnapshot(snapshot, vehicle) {
   const s = snapshot || {}
+  // M-16: a snapshot written by the current form carries every field
+  // key (null when cleared) — it is authoritative, and the linked
+  // record must not resurrect values the user deliberately cleared.
+  // Only a legacy partial snapshot (keys absent) falls back per field.
+  const field = (key, fallback) => (Object.prototype.hasOwnProperty.call(s, key)
+    ? (s[key] ?? '')
+    : (fallback ?? ''))
   return {
-    vin: s.vin || vehicle?.vin || '',
-    year: s.year ?? vehicle?.year ?? '',
-    make: s.make || vehicle?.make || '',
-    model: s.model || vehicle?.model || '',
-    bed_size: s.bed_size || vehicle?.bed_size || '',
-    fleet_unit: s.fleet_unit || vehicle?.fleet_unit || '',
-    color: s.color || vehicle?.color || '',
+    vin: field('vin', vehicle?.vin),
+    year: field('year', vehicle?.year),
+    make: field('make', vehicle?.make),
+    model: field('model', vehicle?.model),
+    bed_size: field('bed_size', vehicle?.bed_size),
+    fleet_unit: field('fleet_unit', vehicle?.fleet_unit),
+    color: field('color', vehicle?.color),
   }
 }
 
@@ -558,7 +611,9 @@ export function vehicleFieldsFromSnapshot(snapshot, vehicle) {
 export function vehicleSnapshotFromFields(fields, vehicleId) {
   const f = fields || {}
   const vin = normalizeVin(f.vin || '')
-  if (!vin && !f.year && !f.make && !f.model && !f.bed_size && !f.fleet_unit && !f.color) return null
+  // M-16: an all-blank vehicle section is an explicit empty snapshot,
+  // never null — null used to trigger "keep the old snapshot" fallbacks
+  // in the store/RPC, resurrecting cleared vehicle fields on list/print.
   return {
     vehicle_id: vehicleId || null,
     year: f.year ? Number(f.year) : null,
@@ -595,9 +650,12 @@ const VEHICLE_AUTOFILL_FIELDS = ['year', 'make', 'model', 'bed_size', 'fleet_uni
 export function vehicleAutofillResult(veh, match, vehicleId) {
   const filled = {}
   for (const k of VEHICLE_AUTOFILL_FIELDS) filled[k] = veh?.[k] || match?.[k] || ''
+  // M-16: silently adopting the matched vehicle_id on open is not an
+  // edit — only filled fields mark the form Unsaved. (vehicleId is
+  // accepted for signature compatibility; linking alone never dirties.)
+  void vehicleId
   const changed =
-    VEHICLE_AUTOFILL_FIELDS.some((k) => String(filled[k] ?? '') !== String(veh?.[k] ?? '')) ||
-    (match?.id ? vehicleId !== match.id : false)
+    VEHICLE_AUTOFILL_FIELDS.some((k) => String(filled[k] ?? '') !== String(veh?.[k] ?? ''))
   return { filled, changed }
 }
 
@@ -631,7 +689,13 @@ export function mergeVehicleFields(existing, incoming) {
 export function resolveVehicleUpsert(vehicles, customerId, fields) {
   const vin = normalizeVin(fields?.vin || '')
   if (!vin) return { action: 'none', vehicle: null, payload: null }
-  const existing = findVehicleByVin(vehicles, vin, customerId)
+  // M-15: only this customer's own record (walk-in = customer_id null)
+  // may be linked or merged into. A VIN on file under a different
+  // customer gets its own record for this customer — ticket fields
+  // never rewrite another customer's vehicle.
+  const existing = (vehicles || []).find(
+    (v) => normalizeVin(v.vin) === vin && (v.customer_id || null) === (customerId || null)
+  ) || null
   if (!existing) {
     return {
       action: 'create',
@@ -668,7 +732,7 @@ export function resolveVehicleUpsert(vehicles, customerId, fields) {
   }
 }
 
-export function duplicateTicket(kind, source, sourceLines, userId, settings) {
+export function duplicateTicket(kind, source, sourceLines, userId, settings, customer = null) {
   // Fleet duplicate: build a NEW ticket prefilled from a source ticket.
   // Pure function — nothing is saved here. The caller opens TicketForm with
   // the result; only Save creates the record, with a NEW atomic number.
@@ -725,11 +789,14 @@ export function duplicateTicket(kind, source, sourceLines, userId, settings) {
         product_id: null,
         part_number: n.part_number || '',
         description: n.description || '',
-        quantity: Number(n.quantity) || 1,
-        unit_price: Number(n.unit_price) || 0,
+        // M-18: an explicit 0 quantity stays 0 on the copy.
+        quantity: normalizedQuantity(n),
+        unit_price: normalizedUnitPrice(n),
         labor_amount: laborAmount(n),
         discount: 0,
-        taxable: !!n.taxable,
+        // M-19: duplicating for a now-tax-exempt customer unchecks
+        // Taxable on the working copy (one-way, like a fresh pick).
+        taxable: customer?.tax_exempt ? false : !!n.taxable,
         line_kind: 'part',
         line_total: 0,
         sort_order: i,
@@ -845,6 +912,9 @@ export function customerTypeOf(customer) {
 // customer record (null/undefined for a walk-in).
 export function canCompleteAndBill(ticket, customer) {
   if (!ticket) return false
+  // M-20: a walk-in is always COD and never Complete-&-bill, whatever
+  // stale terms the ticket carries.
+  if (isWalkInTicket(ticket)) return false
   if (!['Open', 'Draft', 'Issued', 'Partially Paid'].includes(ticket.status)) return false
   if (ticket.converted_invoice_id) return false
   if (customer && customer.customer_type === 'Fleet') return true
@@ -914,7 +984,7 @@ export function cleanLinePayload(line, parentId, parentFk, index) {
     part_number: (line.part_number || '').trim() || null,
     description: (line.description || '').trim(),
     quantity: qty,
-    unit_price: Number(line.unit_price) || 0,
+    unit_price: normalizedUnitPrice(line),
     labor_amount: laborAmount(line),
     discount: 0, // discount removed Nov 18 — old values are ignored, never saved
     taxable: !!line.taxable,

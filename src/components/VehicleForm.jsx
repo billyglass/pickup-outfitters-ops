@@ -145,7 +145,7 @@ export default function VehicleForm({ initial, customers, preselectedCustomerId,
             <button className="btn secondary small" type="button" onClick={() => setConfirmDelete(true)}>Delete this vehicle…</button>
           ) : (
             <span>
-              Delete this vehicle? This cannot be undone.{' '}
+              Delete this vehicle? This only works when no quote or invoice links to it. This cannot be undone.{' '}
               <button className="btn danger small" type="button" onClick={onDelete}>Yes, delete vehicle</button>{' '}
               <button className="btn secondary small" type="button" onClick={() => setConfirmDelete(false)}>Cancel</button>
             </span>

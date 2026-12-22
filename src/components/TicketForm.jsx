@@ -9,7 +9,7 @@ import {
   customerSnapshot,
   vehicleFieldsFromSnapshot, vehicleSnapshotFromFields, findVehicleByVin, vehicleAutofillResult,
   walkInCustomerSnapshot, isWalkInTicket, findCustomerByPhoneOrEmail, customerTypeOf, fmtDate,
-  canEditTicket, salespersonNamesOf, canEditSalespeople, displayInvoiceStatus, canCompleteAndBill, isMeaningfulLine, customerPickerError,
+  canEditTicket, salespersonNamesOf, canEditSalespeople, displayInvoiceStatus, canCompleteAndBill, isMeaningfulLine, customerPickerError, normalizedQuantity, normalizedUnitPrice, roundCents,
 } from '../lib/tickets.js'
 
 const TERMS = ['Due on receipt', 'Net 15', 'Net 30', 'Net 60', 'COD']
@@ -31,10 +31,12 @@ export default function TicketForm({
   const isQuote = kind === 'quote'
   const taxRate = Number(settings?.tax_rate ?? TAX_RATE)
   const [ticket, setTicket] = useState(() => {
-    if (initial) return { ...initial }
+    // M-20: a walk-in ticket is always COD, even if an old saved
+    // walk-in carries stale non-COD terms.
+    if (initial) return { ...initial, ...(isWalkInTicket(initial) ? { payment_terms: 'COD' } : {}) }
     // Duplicate (prefill): a new ticket with no id/number — Save allocates a
     // new atomic number. The original ticket is never touched.
-    if (prefill) return { ...prefill }
+    if (prefill) return { ...prefill, ...(isWalkInTicket(prefill) ? { payment_terms: 'COD' } : {}) }
     const issue = todayStr()
     // A new ticket starts with NO customer picked — just the open search
     // bar. Terms start on the shop default (COD — most customers are COD,
@@ -79,6 +81,13 @@ export default function TicketForm({
     return vehicleFieldsFromSnapshot(src?.vehicle_snapshot || null, linked)
   })
   const [status, setStatus] = useState('saved')
+  // M-4: once a new invoice has saved but a staged payment (or the
+  // save-as-customer step) failed, the form is editing THAT saved
+  // invoice — buttons must read Save changes / Save & issue for its
+  // real status, never "Create invoice" again (retry-Create used to
+  // issue an invoice the user had saved as a Draft).
+  const [savedTicket, setSavedTicket] = useState(null)
+  const formInitial = savedTicket || initial
   // Payments staged while writing a NEW invoice (Nov 25): a payment has
   // nowhere to live until the invoice exists, so it waits here and is
   // written right after Save. Staging marks the form unsaved, so the View
@@ -146,17 +155,24 @@ export default function TicketForm({
   const vinMatchOtherCustomer = !!(vinMatch && ticket.customer_id && vinMatch.customer_id !== ticket.customer_id)
   const lastAutofillVin = useRef('')
   useEffect(() => {
-    if (!vinMatch || vinNorm === lastAutofillVin.current) return
-    lastAutofillVin.current = vinNorm
+    const autofillKey = `${vinNorm}:${walkIn ? 'walk-in' : (ticket.customer_id || '')}`
+    if (!vinMatch || autofillKey === lastAutofillVin.current) return
+    lastAutofillVin.current = autofillKey
     // Only touch the form when the autofill actually fills something.
     // An invoice opened just to record a payment already has every field
     // filled, and marking it Unsaved here made the payment look unsaved
     // too — Record payment already saves the payment on its own, so the
     // form must stay Saved when nothing else changed.
     const { filled, changed } = vehicleAutofillResult(veh, vinMatch, ticket.vehicle_id)
+    // M-15: autofill may borrow YMM from another customer's record,
+    // but the ticket only LINKS to its own customer's vehicle.
+    const sameCustomer = (vinMatch.customer_id || null) === (walkIn ? null : (ticket.customer_id || null))
+    setTicket((t) => {
+      if (sameCustomer) return t.vehicle_id === vinMatch.id ? t : { ...t, vehicle_id: vinMatch.id }
+      return t.vehicle_id === vinMatch.id ? { ...t, vehicle_id: '' } : t
+    })
     if (!changed) return
     setVeh((v) => ({ ...v, ...filled }))
-    setTicket((t) => (t.vehicle_id === vinMatch.id ? t : { ...t, vehicle_id: vinMatch.id }))
     setStatus('unsaved')
   }, [vinMatch, vinNorm]) // eslint-disable-line react-hooks/exhaustive-deps
   const totals = useMemo(() => computeTotals(lines, taxRate, ticket.labor_lump), [lines, taxRate, ticket.labor_lump])
@@ -190,7 +206,7 @@ export default function TicketForm({
   // New tickets are always editable; the DB invoice_guard enforces the
   // invoice side too. Admin edits to a Paid invoice keep a revision/audit
   // trail via the audit trigger.
-  const editable = !initial ? true : canEditTicket(kind, initial, isAdmin)
+  const editable = !formInitial ? true : canEditTicket(kind, formInitial, isAdmin)
   const readOnly = !editable
   // Salesperson lock (Nov 23): Sales may change the salespeople only
   // while creating a new ticket (no initial yet — includes duplicates
@@ -198,14 +214,14 @@ export default function TicketForm({
   // Once a quote is saved or an invoice leaves Draft, the picker is
   // locked for Sales and only Admin can change who's on the ticket.
   // Admin can change them on any editable ticket.
-  const salespersonEditable = !readOnly && canEditSalespeople(kind, initial, isAdmin, !initial)
+  const salespersonEditable = !readOnly && canEditSalespeople(kind, formInitial, isAdmin, !formInitial)
   // Customer lock (H-12): once an invoice leaves Draft, Sales cannot
   // change its customer (the DB guard errors — this prevents the trap
   // in the UI with an explanation). A walk-in invoice may still be
   // linked to a customer (the guard's one exception). Admin may change
   // the customer; the snapshot refreshes on save so print bills the
   // new customer.
-  const customerLocked = !isAdmin && !isQuote && !!initial && initial.status !== 'Draft' && !!initial.customer_id
+  const customerLocked = !isAdmin && !isQuote && !!formInitial && formInitial.status !== 'Draft' && !!formInitial.customer_id
 
   // Salesperson picker model (Nov 23): salesperson_ids[0] is the ticket
   // OWNER — the dropdown replaces the owner outright (extras are kept);
@@ -275,12 +291,42 @@ export default function TicketForm({
     setStatus('unsaved')
   }, [ticket.customer_id, walkIn]) // eslint-disable-line react-hooks/exhaustive-deps
 
+  // M-20: Complete & bill visibility follows the CURRENT mode — a
+  // Fleet Draft toggled to walk-in loses the button/label at once.
+  const completeTicket = walkIn
+    ? { ...ticket, customer_id: null, customer_snapshot: { walk_in: true }, payment_terms: 'COD' }
+    : ticket
+  const completeCustomer = walkIn ? null : customer
+
+  // M-19: if the customer's profile becomes tax-exempt while this
+  // form is open (or a duplicate was made for a now-exempt customer),
+  // uncheck Taxable on the working copy — one-way, Draft/Open only,
+  // never rewriting a billed ticket's history.
+  const prevTaxExempt = useRef(null)
+  useEffect(() => {
+    const exempt = !!customer?.tax_exempt
+    const was = prevTaxExempt.current
+    prevTaxExempt.current = exempt
+    if (readOnly || walkIn || !exempt) return
+    // First run is just opening the form: an existing Draft/Open ticket
+    // is never rewritten on open (a manual Taxable recheck stands).
+    // Only a duplicate working copy unchecks here; after that, only a
+    // profile change to exempt while the form is open does.
+    if (was === null && !prefill) return
+    const workingCopy = !!prefill || !formInitial || ['Draft', 'Open'].includes(formInitial.status)
+    if (!workingCopy) return
+    if (was === true) return
+    if (!lines.some((l) => l.taxable)) return
+    setLines((prev) => prev.map((l) => ({ ...l, taxable: false })))
+    setStatus('unsaved')
+  }, [customer?.tax_exempt]) // eslint-disable-line react-hooks/exhaustive-deps
+
   async function applyRenumber() {
     setRenumberErr('')
     setRenumberMsg('')
     setRenumberBusy(true)
     try {
-      const updated = await store.renameInvoice(initial.id, renumberValue, true)
+      const updated = await store.renameInvoice(formInitial.id, renumberValue, true)
       // Show the new number in the form right away; the ticket itself is
       // untouched — renumber is not an edit, so the saved/unsaved state
       // does not change.
@@ -330,9 +376,9 @@ export default function TicketForm({
       // a safety net, but the saved record should already be clean.)
       const saveLines = lines.map((l) => ({
         ...l,
-        quantity: l.quantity === '' || l.quantity == null ? 1 : Number(l.quantity) || 0,
-        unit_price: Number(l.unit_price) || 0,
-        labor_amount: Number(l.labor_amount) || 0,
+        quantity: normalizedQuantity(l),
+        unit_price: normalizedUnitPrice(l),
+        labor_amount: roundCents(Number(l.labor_amount) || 0),
       }))
       // Invoices only: a new invoice can be created straight to Issued, or
       // saved as a Draft; a Draft being edited can be issued on save or stay
@@ -344,15 +390,15 @@ export default function TicketForm({
       // created-but-unbilled invoice. A new invoice created straight to
       // Issued keeps 'Issued'.
       let targetStatus = !isQuote
-        ? (requestedStatus || (!initial ? 'Issued' : ticket.status))
+        ? (requestedStatus || (!formInitial ? 'Issued' : ticket.status))
         : ticket.status
-      if (!isQuote && initial && initial.status === 'Draft' && requestedStatus === 'Issued') targetStatus = 'Billed'
+      if (!isQuote && formInitial && formInitial.status === 'Draft' && requestedStatus === 'Issued') targetStatus = 'Billed'
       // Snapshots freeze once a ticket leaves its open state — for quotes
       // that is any status other than Open (Lost, or already converted to
       // an invoice and won); for invoices, any status other than Draft.
       // A frozen snapshot is kept exactly as it was, so later customer /
       // vehicle edits don't rewrite history.
-      const snapshotFrozen = initial && (initial.converted_invoice_id || (isQuote ? initial.status !== 'Open' : initial.status !== 'Draft'))
+      const snapshotFrozen = formInitial && (formInitial.converted_invoice_id || (isQuote ? formInitial.status !== 'Open' : formInitial.status !== 'Draft'))
       // Walk-in: the snapshot IS the customer (name + phone live nowhere
       // else), built fresh from the fields — except on a frozen walk-in
       // ticket, where the snapshot is kept as it was.
@@ -363,28 +409,28 @@ export default function TicketForm({
       // a customer, edited walk-in identity) refreshes it — print must
       // bill whoever the ticket now belongs to, never silently keep
       // billing the old customer.
-      const initialWalkIn = !!initial && isWalkInTicket(initial)
-      const customerChanged = !!initial && !prefill && (
+      const initialWalkIn = !!formInitial && isWalkInTicket(formInitial)
+      const customerChanged = !!formInitial && !prefill && (
         walkIn !== initialWalkIn ||
-        (!walkIn && (ticket.customer_id || null) !== (initial.customer_id || null)) ||
+        (!walkIn && (ticket.customer_id || null) !== (formInitial.customer_id || null)) ||
         (walkIn && initialWalkIn && (
-          walkInFields.name.trim() !== (initial.customer_snapshot?.contact_name || initial.customer_snapshot?.company || '') ||
-          walkInFields.phone.trim() !== (initial.customer_snapshot?.phone || '') ||
-          walkInFields.email.trim() !== (initial.customer_snapshot?.email || '')
+          walkInFields.name.trim() !== (formInitial.customer_snapshot?.contact_name || formInitial.customer_snapshot?.company || '') ||
+          walkInFields.phone.trim() !== (formInitial.customer_snapshot?.phone || '') ||
+          walkInFields.email.trim() !== (formInitial.customer_snapshot?.email || '')
         ))
       )
       const snapCustomer = walkIn
-        ? (initial && !prefill && snapshotFrozen && initialWalkIn && !customerChanged
-            ? initial.customer_snapshot
+        ? (formInitial && !prefill && snapshotFrozen && initialWalkIn && !customerChanged
+            ? formInitial.customer_snapshot
             : walkInCustomerSnapshot(walkInFields.name, walkInFields.phone, walkInFields.email))
-        : initial && snapshotFrozen && !customerChanged
-          ? initial.customer_snapshot
+        : formInitial && snapshotFrozen && !customerChanged
+          ? formInitial.customer_snapshot
           : customerSnapshot(customer, contacts, addresses)
       // The vehicle snapshot is ALWAYS built from this ticket's own vehicle
       // fields — these fields are the ticket, so editing them here is what
       // changes the snapshot (and, on save, upserts the Vehicles directory).
       const snapVehicle = vehicleSnapshotFromFields(veh, ticket.vehicle_id || vinMatch?.id || null)
-      const saveTicketArg = { ...ticket, status: targetStatus, customer_id: walkIn ? null : ticket.customer_id, tax_rate: taxRate, customer_snapshot: snapCustomer, vehicle_snapshot: snapVehicle }
+      const saveTicketArg = { ...ticket, status: targetStatus, customer_id: walkIn ? null : ticket.customer_id, payment_terms: walkIn ? 'COD' : ticket.payment_terms, tax_rate: taxRate, customer_snapshot: snapCustomer, vehicle_snapshot: snapVehicle }
       const saved = await store.saveTicket(
         kind,
         saveTicketArg,
@@ -394,10 +440,10 @@ export default function TicketForm({
           // Staged payments on a NEW invoice land in the same
           // transaction as the save (batch 3); on an existing invoice
           // they keep the record-after-save path below.
-          stagedPayments: !isQuote && !initial ? pendingPayments : [],
+          stagedPayments: !isQuote && !formInitial ? pendingPayments : [],
           idempotencyKey: stableActionKey(saveKeyRef, JSON.stringify({
             kind, ticket: saveTicketArg, lines: saveLines,
-            staged: !isQuote && !initial ? pendingPayments : [],
+            staged: !isQuote && !formInitial ? pendingPayments : [],
           })),
         }
       )
@@ -432,6 +478,8 @@ export default function TicketForm({
         }
         setPendingPaymentsRaw(failed)
         if (failed.length) {
+          setSavedTicket(lastUpdated || saved)
+          setRenumberValue((lastUpdated || saved)?.number || '')
           setTicket(lastUpdated || saved)
           setStatus('saved')
           setError(`Invoice saved, but ${failed.length === 1 ? 'a payment' : `${failed.length} payments`} could not be recorded${firstErr?.message ? `: ${firstErr.message}` : ''}. ${failed.length === 1 ? 'It is' : 'They are'} still listed under Payments — hit Retry to record ${failed.length === 1 ? 'it' : 'them'}.`)
@@ -450,6 +498,8 @@ export default function TicketForm({
           onSaved(linked.ticket, { savedAsCustomer: linked.customer, linkedExisting: linked.linkedExisting })
           return
         } catch (saveErr) {
+          setSavedTicket(saved)
+          setRenumberValue(saved?.number || '')
           setTicket(saved)
           setStatus('saved')
           setError(`Ticket saved as a walk-in, but saving the customer failed: ${saveErr.message || 'Save failed.'} Close and use "Save as customer" on the ticket to retry.`)
@@ -462,7 +512,7 @@ export default function TicketForm({
       // to the list. Same label rule as the button above — the current form
       // customer/terms. The parent (Invoices) opens the print view from
       // the extra flag; any other save closes to the list as before.
-      const wasCompleteAndBill = !isQuote && initial && initial.status === 'Draft' && targetStatus === 'Billed' && canCompleteAndBill(ticket, customer)
+      const wasCompleteAndBill = !isQuote && formInitial && formInitial.status === 'Draft' && targetStatus === 'Billed' && canCompleteAndBill(completeTicket, completeCustomer)
       setTicket(saved)
       setStatus('saved')
       onSaved(saved, wasCompleteAndBill ? { openPrint: true } : undefined)
@@ -477,15 +527,15 @@ export default function TicketForm({
     <form className="card ticket-form" onSubmit={save}>
       <div className="row-between">
         <h2 style={{ margin: 0 }}>
-          {initial ? `${isQuote ? 'Quote' : 'Invoice'} ${ticket.number || initial.number}` : prefill ? `New ${isQuote ? 'quote' : 'invoice'} (${prefill.fromProduct ? `from ${prefill.sourceLabel}` : `copy of ${prefill.sourceLabel}`})` : `New ${isQuote ? 'quote' : 'invoice'}`}
-          {initial && <span className="pill" style={{ marginLeft: 8 }}>{displayInvoiceStatus(initial.status)}</span>}
+          {formInitial ? `${isQuote ? 'Quote' : 'Invoice'} ${ticket.number || formInitial.number}` : prefill ? `New ${isQuote ? 'quote' : 'invoice'} (${prefill.fromProduct ? `from ${prefill.sourceLabel}` : `copy of ${prefill.sourceLabel}`})` : `New ${isQuote ? 'quote' : 'invoice'}`}
+          {formInitial && <span className="pill" style={{ marginLeft: 8 }}>{displayInvoiceStatus(formInitial.status)}</span>}
           {prefill && <span className="pill" style={{ marginLeft: 8 }}>New — number assigned on save</span>}
         </h2>
         <span className={`saved ${status === 'saved' ? 'saved-ok' : status === 'saving' ? 'saving' : 'unsaved'}`}>
           {status === 'saved' ? '● Saved' : status === 'saving' ? '● Saving…' : '● Unsaved changes'}
         </span>
       </div>
-      {!isQuote && initial && isAdmin && (
+      {!isQuote && formInitial && isAdmin && (
         <div style={{ marginTop: 12 }}>
           <div className="row" style={{ alignItems: 'flex-end' }}>
             <div>
@@ -522,8 +572,11 @@ export default function TicketForm({
           Pick the customer above, check the line, then Save. A new number is assigned on save.
         </div>
       )}
-      {readOnly && <div className="warn">This ticket is locked for editing ({displayInvoiceStatus(initial?.status)}{initial?.accounting_period_closed ? ' · closed period' : ''}). {isAdmin ? 'Admin: you can still correct it — the change is logged.' : 'Ask an Admin to correct it.'}</div>}
-      {initial && <p className="muted small">Created by {profiles.find((p) => p.id === initial.created_by)?.name || '—'} · Salesperson {salespersonNamesOf(initial, profiles)} · Version {initial.version} · {initial.updated_at ? `Last updated ${fmtDate(initial.updated_at)}` : ''}</p>}
+      {readOnly && <div className="warn">This ticket is locked for editing ({displayInvoiceStatus(formInitial?.status)}{formInitial?.accounting_period_closed ? ' · closed period' : ''}). {isAdmin ? 'Admin: you can still correct it — the change is logged.' : 'Ask an Admin to correct it.'}</div>}
+      {isQuote && formInitial?.converted_invoice_id && (
+        <div className="warn"><strong>This quote was converted to an invoice.</strong> Editing the quote here does not change the invoice — make corrections on the invoice itself.</div>
+      )}
+      {formInitial && <p className="muted small">Created by {profiles.find((p) => p.id === formInitial.created_by)?.name || '—'} · Salesperson {salespersonNamesOf(formInitial, profiles)} · Version {formInitial.version} · {formInitial.updated_at ? `Last updated ${fmtDate(formInitial.updated_at)}` : ''}</p>}
 
       <section className="ticket-section">
       <h3>Customer</h3>
@@ -623,7 +676,7 @@ export default function TicketForm({
               {customer?.flag && (
                 <div className="flag-banner" style={{ marginTop: 12 }}>⚠ Flag: <strong>{customer.flag}</strong>{customer.flag_note ? ` — ${customer.flag_note}` : ''}</div>
               )}
-              {isAdmin && initial && !isQuote && initial.status !== 'Draft' && (ticket.customer_id || null) !== (initial.customer_id || null) && (
+              {isAdmin && formInitial && !isQuote && formInitial.status !== 'Draft' && (ticket.customer_id || null) !== (formInitial.customer_id || null) && (
                 <div className="warn">Customer changed on an issued invoice — saving re-bills this invoice to {customer?.company || 'the new customer'} and the printed invoice will show them.</div>
               )}
             </>
@@ -677,7 +730,7 @@ export default function TicketForm({
             )}
             <div>
               <label>Terms</label>
-              <select value={ticket.payment_terms || 'COD'} disabled={readOnly} onChange={(e) => patch({ payment_terms: e.target.value }, { recomputeDates: true })}>
+              <select value={walkIn ? 'COD' : (ticket.payment_terms || 'COD')} disabled={readOnly || walkIn} onChange={(e) => patch({ payment_terms: e.target.value }, { recomputeDates: true })}>
                 {TERMS.map((t) => <option key={t}>{t}</option>)}
               </select>
             </div>
@@ -756,7 +809,7 @@ export default function TicketForm({
           <div className="line-fields">
             <div>
               <label>Qty</label>
-              <input type="number" min="0" step="0.01" value={line.quantity ?? ''} disabled={readOnly} onChange={(e) => updateLine(i, { quantity: e.target.value === '' ? '' : Number(e.target.value) || 0 })} onBlur={() => { if (line.quantity === '' || line.quantity == null) updateLine(i, { quantity: 1 }) }} />
+              <input type="number" min="0" step="0.01" value={line.quantity ?? ''} disabled={readOnly} onChange={(e) => updateLine(i, { quantity: e.target.value === '' ? '' : Number(e.target.value) || 0 })} onBlur={() => updateLine(i, { quantity: normalizedQuantity(line) })} />
             </div>
             <div className="line-desc">
               <label>Description</label>
@@ -768,7 +821,7 @@ export default function TicketForm({
             </div>
             <div>
               <label>Unit price</label>
-              <input type="number" min="0" step="0.01" value={line.unit_price ?? ''} disabled={readOnly} placeholder="0.00" onChange={(e) => updateLine(i, { unit_price: e.target.value === '' ? '' : Number(e.target.value) || 0 })} onBlur={() => { if (line.unit_price === '' || line.unit_price == null) updateLine(i, { unit_price: 0 }) }} />
+              <input type="number" min="0" step="0.01" value={line.unit_price ?? ''} disabled={readOnly} placeholder="0.00" onChange={(e) => updateLine(i, { unit_price: e.target.value === '' ? '' : Number(e.target.value) || 0 })} onBlur={() => updateLine(i, { unit_price: normalizedUnitPrice(line) })} />
             </div>
             <div>
               <label>Labor $</label>
@@ -858,13 +911,13 @@ export default function TicketForm({
       </section>
 
       <div className="row" style={{ marginTop: 20 }}>
-        {!readOnly && !isQuote && !initial && (
+        {!readOnly && !isQuote && !formInitial && (
           <>
             <button className="btn" type="submit" disabled={status === 'saving'} onClick={() => { submitStatusRef.current = 'Issued' }}>{status === 'saving' ? 'Saving…' : 'Create invoice'}</button>
             <button className="btn secondary" type="submit" disabled={status === 'saving'} onClick={() => { submitStatusRef.current = 'Draft' }}>{status === 'saving' ? 'Saving…' : 'Save as draft'}</button>
           </>
         )}
-        {!readOnly && !isQuote && initial && initial.status === 'Draft' && (
+        {!readOnly && !isQuote && formInitial && formInitial.status === 'Draft' && (
           <>
             {/* Complete & bill (Nov 25): a Draft invoice for a fleet/terms
                 account issues under that label instead of "Save & issue".
@@ -872,11 +925,11 @@ export default function TicketForm({
                 the label changes, and it follows the CURRENT form
                 customer/terms, so picking a different customer can show or
                 hide it. "Save draft" stays as-is. */}
-            <button className="btn" type="submit" disabled={status === 'saving'} onClick={() => { submitStatusRef.current = 'Issued' }}>{status === 'saving' ? 'Saving…' : canCompleteAndBill(ticket, customer) ? 'Complete & bill' : 'Save & issue'}</button>
+            <button className="btn" type="submit" disabled={status === 'saving'} onClick={() => { submitStatusRef.current = 'Issued' }}>{status === 'saving' ? 'Saving…' : canCompleteAndBill(completeTicket, completeCustomer) ? 'Complete & bill' : 'Save & issue'}</button>
             <button className="btn secondary" type="submit" disabled={status === 'saving'} onClick={() => { submitStatusRef.current = 'Draft' }}>{status === 'saving' ? 'Saving…' : 'Save draft'}</button>
           </>
         )}
-        {!readOnly && (isQuote || (initial && initial.status !== 'Draft')) && <button className="btn" type="submit" disabled={status === 'saving'}>{status === 'saving' ? 'Saving…' : initial ? 'Save changes' : `Save ${isQuote ? 'quote' : 'invoice'}`}</button>}
+        {!readOnly && (isQuote || (formInitial && formInitial.status !== 'Draft')) && <button className="btn" type="submit" disabled={status === 'saving'}>{status === 'saving' ? 'Saving…' : formInitial ? 'Save changes' : `Save ${isQuote ? 'quote' : 'invoice'}`}</button>}
         {/* Complete & bill on an already-Open invoice (Nov 25): the BILLING
             moment for a fleet/terms account — re-stamps the billing/due
             dates without touching the status. type="button", NOT a submit:
@@ -884,10 +937,10 @@ export default function TicketForm({
             unsaved edits are not included). Sits next to Save changes; the
             Draft form keeps its relabeled primary button. Visibility
             follows the CURRENT form customer/terms. */}
-        {!readOnly && !isQuote && initial && ['Issued', 'Partially Paid'].includes(initial.status) && onBillInvoice && canCompleteAndBill(ticket, customer) && (
+        {!readOnly && !isQuote && formInitial && ['Issued', 'Partially Paid'].includes(formInitial.status) && onBillInvoice && canCompleteAndBill(completeTicket, completeCustomer) && (
           <button className="btn" type="button" disabled={billInvoiceBusy} onClick={onBillInvoice}>Complete &amp; bill</button>
         )}
-        {initial && onView && (
+        {formInitial && onView && (
           <button
             className="btn secondary" type="button"
             onClick={() => {
@@ -901,13 +954,13 @@ export default function TicketForm({
             View
           </button>
         )}
-        {initial && onDuplicate && <button className="btn secondary" type="button" onClick={onDuplicate}>Duplicate</button>}
-        {initial && onConvert && <button className="btn" type="button" onClick={onConvert}>Convert to invoice</button>}
+        {formInitial && onDuplicate && <button className="btn secondary" type="button" onClick={onDuplicate}>Duplicate</button>}
+        {formInitial && onConvert && <button className="btn" type="button" onClick={onConvert}>Convert to invoice</button>}
         {/* Complete & bill (Nov 25): fleet/terms only. Visibility follows
             the CURRENT form customer/terms — picking a different customer
             can show or hide it — not just the saved values. The action
             itself converts the saved quote (same caveat as Convert). */}
-        {initial && onCompleteAndBill && canCompleteAndBill(ticket, customers.find((c) => c.id === ticket.customer_id)) && (
+        {formInitial && onCompleteAndBill && canCompleteAndBill(completeTicket, completeCustomer) && (
           <button className="btn" type="button" disabled={completeAndBillBusy} onClick={onCompleteAndBill}>Complete &amp; bill</button>
         )}
         <button
@@ -921,7 +974,7 @@ export default function TicketForm({
           }}
         >Close</button>
       </div>
-      {initial && onDelete && (
+      {formInitial && onDelete && (
         <div className="danger-zone">
           {!confirmDelete ? (
             <button className="btn secondary small" type="button" onClick={() => setConfirmDelete(true)}>Delete this {isQuote ? 'quote' : 'invoice'}…</button>
@@ -938,7 +991,7 @@ export default function TicketForm({
           )}
         </div>
       )}
-      {!initial && <p className="muted small">Saving assigns the number automatically ({isQuote ? 'quotes QT-A…' : 'invoices INV-…'}) — numbers are never typed in by hand.{prefill && !prefill.fromProduct ? ` This is a copy of ${prefill.sourceLabel}; the original is unchanged.` : ''}</p>}
+      {!formInitial && <p className="muted small">Saving assigns the number automatically ({isQuote ? 'quotes QT-A…' : 'invoices INV-…'}) — numbers are never typed in by hand.{prefill && !prefill.fromProduct ? ` This is a copy of ${prefill.sourceLabel}; the original is unchanged.` : ''}</p>}
     </form>
   )
 }

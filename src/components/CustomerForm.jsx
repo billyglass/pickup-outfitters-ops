@@ -199,7 +199,7 @@ export default function CustomerForm({ initial, contacts: initialContacts, addre
             <button className="btn secondary small" type="button" onClick={() => setConfirmDelete(true)}>Delete this customer…</button>
           ) : (
             <span>
-              Delete this customer and all of its vehicles? This cannot be undone.{' '}
+              Delete this customer, its contacts, addresses, notes, photos, and vehicles? This only works when they have no quotes, invoices, or credit records — customer history cannot be deleted. This cannot be undone.{' '}
               <button className="btn danger small" type="button" onClick={onDelete}>Yes, delete customer</button>{' '}
               <button className="btn secondary small" type="button" onClick={() => setConfirmDelete(false)}>Cancel</button>
             </span>

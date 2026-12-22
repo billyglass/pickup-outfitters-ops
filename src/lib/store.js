@@ -1,11 +1,11 @@
 import { supabase, supabaseConfigured } from './supabase.js'
 import { normalizeVin } from './csv.js'
-import { computeTotals, cleanLinePayload, lineTotal, roundCents, invoiceDatesOnSave, invoiceBillingDates, todayStr, resolveVehicleUpsert, vehicleSnapshotFromFields, isWalkInTicket, customerSnapshot, customerTypeOf, findCustomerByPhoneOrEmail, deriveInvoiceBalance, overdueInvoiceIds, isMeaningfulLine, meaningfulLines, normalizedQuantity } from './tickets.js'
+import { computeTotals, cleanLinePayload, lineTotal, roundCents, invoiceDatesOnSave, invoiceBillingDates, todayStr, resolveVehicleUpsert, vehicleSnapshotFromFields, isWalkInTicket, customerSnapshot, customerTypeOf, findCustomerByPhoneOrEmail, deriveInvoiceBalance, overdueInvoiceIds, isMeaningfulLine, meaningfulLines, normalizedQuantity, normalizedUnitPrice, ticketStatusTransitionError } from './tickets.js'
 import { titleCaseName } from './names.js'
 import { formatPhone } from './phones.js'
 import { unclosedAddedDays } from './endOfDay.js'
 import { deriveBillBalance } from './ap.js'
-import { creditAvailable, creditApplySplit, validatePaymentTarget, paidSoFarOrThrow, ALLOCATABLE_STATUSES } from './arExtras.js'
+import { creditAvailable, creditApplySplit, sortCreditsOldestFirst, validatePaymentTarget, paidSoFarOrThrow, ALLOCATABLE_STATUSES } from './arExtras.js'
 import { fetchAllPages } from './pagination.js'
 import { searchState } from './search.js'
 
@@ -28,6 +28,8 @@ const LS_CUSTOMER_CREDITS = 'po_ops_customer_credits_v1'
 const LS_CREDIT_REFUNDS = 'po_ops_credit_refunds_v1'
 const LS_VEHICLES = 'po_ops_vehicles_v1'
 const LS_IDEMPOTENCY = 'po_ops_idempotency_v1'
+const LS_NUMBER_SEQ = 'po_ops_number_seq_v1'
+const LS_CREDIT_SEQ = 'po_ops_credit_seq_v1'
 
 export class VersionConflict extends Error {
   constructor(message) {
@@ -182,6 +184,20 @@ function lsRead(key, fallback) {
 }
 function lsWrite(key, value) {
   localStorage.setItem(key, JSON.stringify(value))
+}
+
+// M-3 local mirror: monotonic credit insertion sequence so credits
+// created in the same millisecond still spend oldest-first.
+function nextLocalCreditSeq() {
+  const existing = lsRead(LS_CUSTOMER_CREDITS, [])
+  const stored = Number(lsRead(LS_CREDIT_SEQ, 0)) || 0
+  const maxExisting = existing.reduce((m, c) => Math.max(m, Number(c.credit_seq) || 0), 0)
+  const next = Math.max(stored, maxExisting) + 1
+  lsWrite(LS_CREDIT_SEQ, next)
+  return next
+}
+function withLocalCreditSeq(credit) {
+  return { ...credit, credit_seq: credit.credit_seq ?? nextLocalCreditSeq() }
 }
 
 // --- Supabase ---------------------------------------------------------------
@@ -376,7 +392,7 @@ async function sbSaveVehicle(vehicle) {
       .eq('version', vehicle.version)
       .select()
       .single()
-    if (error) throw error
+    if (error) throw vehicleSaveError(error)
     if (!data) throw new VersionConflict('Save conflict — this record changed since you opened it.')
     return data
   }
@@ -395,8 +411,15 @@ async function sbSaveVehicle(vehicle) {
     })
     .select()
     .single()
-  if (error) throw error
+  if (error) throw vehicleSaveError(error)
   return data
+}
+
+function vehicleSaveError(error) {
+  if (error?.code === '23505' || /vehicles_.*vin.*unique|duplicate key/i.test(error?.message || '')) {
+    return new Error('That VIN is already on file for this customer — open the existing vehicle record instead of creating a duplicate.')
+  }
+  return error
 }
 
 async function sbCheckVin(vin, excludeId) {
@@ -410,12 +433,64 @@ async function sbCheckVin(vin, excludeId) {
   return (data || []).filter((v) => v.id !== excludeId)
 }
 
+// M-21: delete pre-checks with plain-language counts instead of raw
+// FK errors. A customer with tickets or credit history is a business
+// record — it stays. Vehicles/contacts/addresses/notes/photos cascade
+// only once nothing references the customer.
+async function sbCount(table, column, id) {
+  const { count, error } = await supabase
+    .from(table).select('id', { count: 'exact', head: true }).eq(column, id)
+  if (error) throw error
+  return count || 0
+}
+
 async function sbDeleteCustomer(id) {
+  const [quotes, invoices, credits] = await Promise.all([
+    sbCount('quotes', 'customer_id', id),
+    sbCount('invoices', 'customer_id', id),
+    sbCount('customer_credits', 'customer_id', id),
+  ])
+  if (quotes || invoices || credits) {
+    const parts = [
+      quotes ? `${quotes} quote${quotes === 1 ? '' : 's'}` : '',
+      invoices ? `${invoices} invoice${invoices === 1 ? '' : 's'}` : '',
+      credits ? `${credits} credit record${credits === 1 ? '' : 's'}` : '',
+    ].filter(Boolean).join(', ')
+    throw new Error(`This customer cannot be deleted — they have ${parts} on file. Customer history stays; delete is only for records created by mistake with no tickets or credits.`)
+  }
+  // Their vehicles cascade with the customer, but a vehicle linked to
+  // another customer's ticket would FK-block the delete — name it.
+  const vehicleIds = (await sbFetchAll(() => supabase
+    .from('vehicles').select('id').eq('customer_id', id).order('id', { ascending: true })))
+    .map((v) => v.id)
+  if (vehicleIds.length) {
+    let linked = 0
+    for (let i = 0; i < vehicleIds.length; i += 200) {
+      const chunk = vehicleIds.slice(i, i + 200)
+      for (const table of ['quotes', 'invoices']) {
+        const { count, error } = await supabase
+          .from(table).select('id', { count: 'exact', head: true }).in('vehicle_id', chunk)
+        if (error) throw error
+        linked += count || 0
+      }
+    }
+    if (linked) {
+      throw new Error(`This customer cannot be deleted — ${linked} ticket${linked === 1 ? '' : 's'} link${linked === 1 ? 's' : ''} to their vehicle${vehicleIds.length === 1 ? '' : 's'}. Unlink or delete those tickets first.`)
+    }
+  }
   const { error } = await supabase.from('customers').delete().eq('id', id)
   if (error) throw error
 }
 
 async function sbDeleteVehicle(id) {
+  const [quotes, invoices] = await Promise.all([
+    sbCount('quotes', 'vehicle_id', id),
+    sbCount('invoices', 'vehicle_id', id),
+  ])
+  if (quotes || invoices) {
+    const total = quotes + invoices
+    throw new Error(`This vehicle cannot be deleted — ${total} ticket${total === 1 ? '' : 's'} (${quotes} quote${quotes === 1 ? '' : 's'}, ${invoices} invoice${invoices === 1 ? '' : 's'}) link${total === 1 ? 's' : ''} to it. The tickets keep their vehicle snapshot either way; delete is only for records created by mistake.`)
+  }
   const { error } = await supabase.from('vehicles').delete().eq('id', id)
   if (error) throw error
 }
@@ -517,7 +592,18 @@ async function sbUpsertVehicleFromTicket(customerId, snapshot) {
   if (decision.action === 'none' || decision.action === 'link') return decision.vehicle
   if (decision.action === 'create') {
     const { data, error: insErr } = await supabase.from('vehicles').insert(decision.payload).select().single()
-    if (insErr) throw insErr
+    if (insErr) {
+      // M-15: a concurrent save won the unique (customer, VIN) index —
+      // link to the winner instead of erroring or duplicating.
+      if (insErr.code === '23505') {
+        const winners = await sbFetchAll(() => supabase
+          .from('vehicles').select('*').eq('vin_normalized', vin)
+          .order('id', { ascending: true }))
+        const winner = (winners || []).find((v) => (v.customer_id || null) === (customerId || null))
+        if (winner) return winner
+      }
+      throw vehicleSaveError(insErr)
+    }
     return data
   }
   // update — plain update by id (no version predicate: this is a merge of
@@ -596,7 +682,10 @@ async function sbSaveTicket(kind, ticket, lines, userId) {
   let vehicle = null
   const upsertAndLink = async (header) => {
     vehicle = await sbUpsertVehicleFromTicket(ticket.customer_id, ticket.vehicle_snapshot)
-    header.vehicle_id = vehicle?.id || ticket.vehicle_id || null
+    // M-16: no VIN on the ticket = no linked vehicle. Never fall back
+    // to the previously linked record — clearing the vehicle section
+    // must actually clear it.
+    header.vehicle_id = vehicle?.id || null
     header.vehicle_snapshot = vehicleSnapshotFromFields(
       {
         vin: ticket.vehicle_snapshot?.vin || '',
@@ -608,7 +697,7 @@ async function sbSaveTicket(kind, ticket, lines, userId) {
         color: ticket.vehicle_snapshot?.color || '',
       },
       header.vehicle_id
-    ) || header.vehicle_snapshot
+    )
     return header
   }
   const header = {
@@ -622,7 +711,8 @@ async function sbSaveTicket(kind, ticket, lines, userId) {
       : (userId ? [userId] : []),
     status: ticket.status,
     po_number: ticket.po_number || null,
-    payment_terms: ticket.payment_terms || 'COD',
+    // M-20: walk-ins are always COD, whatever stale terms ride along.
+    payment_terms: isWalkInTicket(ticket) ? 'COD' : (ticket.payment_terms || 'COD'),
     customer_notes: ticket.customer_notes || null,
     internal_notes: ticket.internal_notes || null,
     customer_snapshot: ticket.customer_snapshot || null,
@@ -737,7 +827,11 @@ async function sbSetTicketStatus(kind, ticket, status, userId, extra = {}) {
   const table = ticketTable(kind)
   const { data: current, error: curErr } = await supabase.from(ticketReadSource(kind)).select('*').eq('id', ticket.id).single()
   if (curErr) throw curErr
+  // M-22: stale rows cannot resurrect a Paid invoice to Billed, etc.
+  const transitionError = ticketStatusTransitionError(kind, current.status, status, current)
+  if (transitionError) throw new Error(transitionError)
   const patch = { status, ...extra }
+  if (kind === 'invoice' && isWalkInTicket(current)) patch.payment_terms = 'COD'
   if (kind === 'invoice' && status === 'Paid') patch.balance_due = 0
   // H-3: never strand payments by a plain status flip to Void — the
   // void flow (store.voidInvoice) moves paid money to customer credit.
@@ -771,7 +865,7 @@ async function sbSetTicketStatus(kind, ticket, status, userId, extra = {}) {
       currentDueDate: current.due_date,
       currentTerms: current.payment_terms,
       newStatus: patch.status,
-      newTerms: current.payment_terms,
+      newTerms: patch.payment_terms || current.payment_terms,
     })
     patch.issue_date = dates.issue_date
     patch.due_date = dates.due_date
@@ -802,6 +896,7 @@ async function sbBillInvoice(invoice, userId) {
   if (!['Issued', 'Partially Paid'].includes(current.status)) {
     throw new Error('Only an open invoice can be billed.')
   }
+  if (isWalkInTicket(current)) throw new Error('A walk-in invoice is COD — there is nothing to bill on terms.')
   const dates = invoiceBillingDates(current.payment_terms)
   const patch = { issue_date: dates.issue_date, due_date: dates.due_date }
   if (current.status === 'Issued') patch.status = 'Billed'
@@ -825,6 +920,7 @@ function localBillInvoice(invoice, userId) {
   if (!['Issued', 'Partially Paid'].includes(rows[idx].status)) {
     throw new Error('Only an open invoice can be billed.')
   }
+  if (isWalkInTicket(rows[idx])) throw new Error('A walk-in invoice is COD — there is nothing to bill on terms.')
   if (invoice.version != null && rows[idx].version !== invoice.version) {
     throw new VersionConflict('Billing conflict — this invoice changed since you opened it. Reload and try again.')
   }
@@ -1199,18 +1295,28 @@ async function sbSaveWalkInAsCustomer(kind, ticket, customerType, userId) {
   const phone = (snap.phone || '').trim()
   const email = (snap.email || '').trim()
   const type = customerType === 'Fleet' ? 'Fleet' : 'Retail'
+  const table = ticketTable(kind)
+  const { data: current, error: curErr } = await supabase.from(ticketReadSource(kind)).select('*').eq('id', ticket.id).single()
+  if (curErr) throw curErr
   const [customers, contacts] = await Promise.all([
     sbFetchAll(() => supabase.from('customers')
-      .select('id, company, customer_type, payment_terms, tax_exempt')
+      .select('*')
       .order('id', { ascending: true })),
     sbFetchAll(() => supabase.from('contacts')
-      .select('id, customer_id, name, phone, email')
+      .select('*')
       .order('id', { ascending: true })),
   ])
   let customer = findCustomerByPhoneOrEmail(customers, contacts, phone, email)
   let linkedExisting = false
+  let customerContacts = []
+  let customerAddresses = []
   if (customer) {
     linkedExisting = true
+    // M-14: the snapshot comes from the customer's real record —
+    // primary contact and billing address — not the walk-in fields.
+    customerContacts = contacts.filter((c) => c.customer_id === customer.id)
+    customerAddresses = await sbFetchAll(() => supabase.from('customer_addresses')
+      .select('*').eq('customer_id', customer.id).order('id', { ascending: true }))
   } else {
     customer = await sbSaveCustomer(
       {
@@ -1223,28 +1329,61 @@ async function sbSaveWalkInAsCustomer(kind, ticket, customerType, userId) {
       [{ name, phone: phone || null, email: email || null, title: '', is_primary: true }],
       []
     )
-    // The old customers.notes box is gone — keep the "created from
-    // walk-in" trail as the customer's first log entry instead. Best
-    // effort: never fail the save over a note.
+    customerContacts = [{ customer_id: customer.id, name, phone: phone || null, email: email || null, is_primary: true }]
     try { await sbAddNote(customer.id, `Created from walk-in ${kind === 'quote' ? 'quote' : 'invoice'} ${ticket.number || ''} on ${todayStr()}.`, null) } catch (err) { /* informational only */ }
   }
-  const snapshot = customerSnapshot(
-    customer,
-    [{ customer_id: customer.id, name, phone: phone || null, email: email || null, is_primary: true }],
-    []
-  )
-  const table = ticketTable(kind)
-  const { data: current, error: curErr } = await supabase.from(table).select('version').eq('id', ticket.id).single()
-  if (curErr) throw curErr
+  const snapshot = customerSnapshot(customer, customerContacts, customerAddresses)
+  // M-14/M-19 refresh rule: an unbilled ticket (Open quote / Draft
+  // invoice) adopts the customer's profile terms, and a tax-exempt
+  // customer's lines uncheck. A billed/paid ticket keeps its terms,
+  // dates, and taxed lines — history is not rewritten; only the
+  // identity snapshot refreshes.
+  const unbilled = kind === 'quote' ? current.status === 'Open' : current.status === 'Draft'
+  const patch = { customer_id: customer.id, customer_snapshot: snapshot }
+  if (unbilled && customer.payment_terms) patch.payment_terms = customer.payment_terms
   const { data: updated, error: updErr } = await supabase
     .from(table)
-    .update({ customer_id: customer.id, customer_snapshot: snapshot })
+    .update(patch)
     .eq('id', ticket.id)
     .eq('version', current.version)
-    .select()
+    .select(kind === 'invoice' ? INVOICE_SAFE_COLUMNS : '*')
     .single()
   if (updErr) throw updErr
   if (!updated) throw new VersionConflict('This ticket changed since you opened it. Reload and try again.')
+  let resultTicket = kind === 'invoice' ? withMaskedInvoiceFields(updated) : updated
+  if (unbilled && customer.tax_exempt) {
+    const lineTableName = lineTable(kind)
+    const fk = lineFk(kind)
+    const lines = await sbFetchAll(() => supabase.from(lineTableName)
+      .select('*').eq(fk, ticket.id).order('sort_order', { ascending: true }).order('id', { ascending: true }))
+    if (lines.some((l) => l.taxable)) {
+      const { error: lineErr } = await supabase.from(lineTableName)
+        .update({ taxable: false }).eq(fk, ticket.id).eq('taxable', true)
+      if (lineErr) throw lineErr
+      // Totals follow the unchecked lines (tax drops to $0).
+      const totals = computeTotals(
+        lines.map((l) => ({ ...l, taxable: false })),
+        0.0774,
+        current.labor_lump
+      )
+      const headerPatch = {
+        subtotal: totals.subtotal, tax_total: totals.taxTotal, total: totals.total,
+      }
+      if (kind === 'invoice') {
+        const pays = await sbFetchAll(() => supabase.from('invoice_payments')
+          .select('amount').eq('invoice_id', ticket.id).order('id', { ascending: true }))
+        const paid = roundCents(pays.reduce((sum, x) => sum + (Number(x.amount) || 0), 0))
+        const derived = deriveInvoiceBalance(totals.total, paid, resultTicket.status, false)
+        headerPatch.balance_due = derived.balanceDue
+        headerPatch.status = derived.status
+      }
+      const { data: retotaled, error: totalErr } = await supabase.from(table)
+        .update(headerPatch).eq('id', ticket.id)
+        .select(kind === 'invoice' ? INVOICE_SAFE_COLUMNS : '*').single()
+      if (totalErr) throw totalErr
+      resultTicket = kind === 'invoice' ? withMaskedInvoiceFields(retotaled) : retotaled
+    }
+  }
   // Link the ticket's vehicle to the new customer — only if it has no
   // customer yet (never steal a vehicle that belongs to someone else).
   if (ticket.vehicle_id) {
@@ -1253,7 +1392,7 @@ async function sbSaveWalkInAsCustomer(kind, ticket, customerType, userId) {
       await supabase.from('vehicles').update({ customer_id: customer.id }).eq('id', veh.id)
     }
   }
-  return { customer, ticket: updated, linkedExisting }
+  return { customer, ticket: resultTicket, linkedExisting }
 }
 
 function localSaveWalkInAsCustomer(kind, ticket, customerType) {
@@ -1267,9 +1406,18 @@ function localSaveWalkInAsCustomer(kind, ticket, customerType) {
   const email = (snap.email || '').trim()
   const type = customerType === 'Fleet' ? 'Fleet' : 'Retail'
   const customers = lsRead(LS_CUSTOMERS, [])
-  // Local mode stores no contacts, so match on the company name (a
-  // walk-in-created customer has company = the buyer's name).
-  let customer = customers.find((c) => String(c.company || '').trim().toLowerCase() === name.toLowerCase()) || null
+  // M-14: local mode matches by phone/email like Supabase — never by
+  // name alone (the wrong John Smith must not absorb the ticket).
+  // Local customers carry their primary contact inline
+  // (contact_name/contact_phone/contact_email) for exactly this match.
+  const localContacts = customers.map((c) => ({
+    customer_id: c.id,
+    name: c.contact_name || c.company,
+    phone: c.contact_phone || c.phone || null,
+    email: c.contact_email || c.email || null,
+    is_primary: true,
+  }))
+  let customer = findCustomerByPhoneOrEmail(customers, localContacts, phone, email)
   let linkedExisting = false
   const now = new Date().toISOString()
   if (customer) {
@@ -1278,23 +1426,50 @@ function localSaveWalkInAsCustomer(kind, ticket, customerType) {
     customer = {
       id: uid(), company: name, customer_type: type, tax_exempt: false,
       payment_terms: 'COD',
+      contact_name: name, contact_phone: phone || null, contact_email: email || null,
       version: 1, created_at: now, updated_at: now,
     }
     lsWrite(LS_CUSTOMERS, [customer, ...customers])
-    // The old customers.notes box is gone — keep the "created from
-    // walk-in" trail as the customer's first log entry instead.
     try { localAddNote(customer.id, `Created from walk-in ${kind === 'quote' ? 'quote' : 'invoice'} ${ticket.number || ''} on ${todayStr()}.`, null) } catch (err) { /* informational only */ }
   }
   const snapshot = {
-    company: customer.company, contact_name: name, phone: formatPhone(phone) || null,
-    email: email || null, address: null, payment_terms: customer.payment_terms,
+    company: customer.company,
+    contact_name: customer.contact_name || name,
+    phone: formatPhone(customer.contact_phone || customer.phone || phone) || null,
+    email: customer.contact_email || customer.email || email || null,
+    address: customer.address || null,
+    payment_terms: customer.payment_terms,
     tax_exempt: !!customer.tax_exempt,
   }
   const key = kind === 'quote' ? LS_QUOTES : LS_INVOICES
   const rows = lsRead(key, [])
   const idx = rows.findIndex((r) => r.id === ticket.id)
   if (idx < 0) throw new Error('Ticket not found in local mode.')
-  const updated = { ...rows[idx], customer_id: customer.id, customer_snapshot: snapshot, version: (rows[idx].version || 1) + 1, updated_at: now }
+  const current = rows[idx]
+  const unbilled = kind === 'quote' ? current.status === 'Open' : current.status === 'Draft'
+  let updated = {
+    ...current,
+    customer_id: customer.id,
+    customer_snapshot: snapshot,
+    ...(unbilled && customer.payment_terms ? { payment_terms: customer.payment_terms } : {}),
+    version: (current.version || 1) + 1,
+    updated_at: now,
+  }
+  if (unbilled && customer.tax_exempt && (updated.lines || []).some((l) => l.taxable)) {
+    const lines = (updated.lines || []).map((l) => ({ ...l, taxable: false }))
+    const totals = computeTotals(lines, 0.0774, updated.labor_lump)
+    updated = {
+      ...updated, lines,
+      subtotal: totals.subtotal, tax_total: totals.taxTotal, total: totals.total,
+    }
+    if (kind === 'invoice') {
+      const paid = roundCents(localListPayments(ticket.id)
+        .reduce((sum, x) => sum + (Number(x.amount) || 0), 0))
+      const derived = deriveInvoiceBalance(totals.total, paid, updated.status, false)
+      updated.balance_due = derived.balanceDue
+      updated.status = derived.status
+    }
+  }
   rows[idx] = updated
   lsWrite(key, rows)
   if (ticket.vehicle_id) {
@@ -1319,7 +1494,7 @@ async function sbSaveProduct(product, isAdmin, userId) {
     part_number: (product.part_number || '').trim() || null,
     name: (product.name || '').trim(),
     description: (product.description || '').trim() || null,
-    default_price: Number(product.default_price) || 0,
+    default_price: roundCents(Number(product.default_price) || 0),
     taxable: !!product.taxable,
     type: product.type || 'part',
     active: product.active !== false,
@@ -1336,11 +1511,11 @@ async function sbSaveProduct(product, isAdmin, userId) {
   }
   const { error: costErr } = await supabase.from('product_costs').upsert({
     product_id: data.id,
-    cost: Number(product.cost) || 0,
+    cost: roundCents(Number(product.cost) || 0),
     updated_by: userId || null,
   })
   if (costErr) throw costErr
-  return { ...data, cost: Number(product.cost) || 0 }
+  return { ...data, cost: roundCents(Number(product.cost) || 0) }
 }
 
 // --- Local mode -------------------------------------------------------------
@@ -1392,10 +1567,17 @@ function localRenameInvoice(id, target) {
   if (rows.some((r) => r.id !== id && r.number === target)) {
     throw new Error(`${target} is already used by another invoice.`)
   }
+  // M-12: a previous number of ANOTHER invoice is taken too — search
+  // must never match two invoices. Renumbering back to this invoice's
+  // own previous number is allowed and dedupes the list.
+  if (rows.some((r) => r.id !== id && (r.previous_numbers || []).includes(target))) {
+    throw new Error(`${target} was a previous number of another invoice — it stays reserved for searching that invoice. Pick a different number.`)
+  }
   rows[idx] = {
     ...current,
     number: target,
-    previous_numbers: [...(current.previous_numbers || []), current.number],
+    previous_numbers: [...new Set([...(current.previous_numbers || []), current.number])]
+      .filter((n) => n !== target),
     // H-13: mirror the DB version trigger so renumber-then-save sees
     // the same version bump in local mode as in Supabase mode.
     version: (current.version || 1) + 1,
@@ -1406,17 +1588,31 @@ function localRenameInvoice(id, target) {
 }
 
 function localNextNumber(kind) {
-  // Local mode mirrors the separate server sequences: quotes draw from
-  // their own counter (QT-A…), invoices from their own (INV-…), each
-  // seeded after the highest numeric suffix already used by that kind
-  // (or 1001 if there are no tickets of that kind yet). The two systems
-  // are independent, so a quote and an invoice may share a numeric part.
+  // M-13: local mode mirrors the server sequences — a persistent
+  // counter per kind, seeded after the highest number ever used
+  // (current AND previous numbers, M-12). Deleting the highest ticket
+  // never recycles its number, and renumbering never advances the
+  // counter (localRenameInvoice does not touch it).
   const rows = lsRead(kind === 'quote' ? LS_QUOTES : LS_INVOICES, [])
-  const maxNum = rows.reduce((m, t) => {
-    const n = parseInt(String(t.number || '').replace(/[^0-9]/g, ''), 10)
-    return Number.isFinite(n) ? Math.max(m, n) : m
+  const maxUsed = rows.reduce((m, t) => {
+    const nums = [t.number, ...(t.previous_numbers || [])]
+    for (const num of nums) {
+      const n = parseInt(String(num || '').replace(/[^0-9]/g, ''), 10)
+      if (Number.isFinite(n)) m = Math.max(m, n)
+    }
+    return m
   }, 1000)
-  return maxNum + 1
+  const counters = lsRead(LS_NUMBER_SEQ, {})
+  // Once a counter exists it is authoritative (renumbering to INV-2000
+  // must not move the next automatic number); seed from existing
+  // numbers only the first time. Skip candidates already taken by a
+  // current or previous number, mirroring next_invoice_number().
+  let next = (Number(counters[kind]) || Math.max(1000, maxUsed)) + 1
+  const taken = new Set(rows.flatMap((t) => [t.number, ...(t.previous_numbers || [])]))
+  const prefix = kind === 'quote' ? 'QT-A' : 'INV-'
+  while (taken.has(`${prefix}${next}`)) next += 1
+  lsWrite(LS_NUMBER_SEQ, { ...counters, [kind]: next })
+  return next
 }
 
 function localSaveTicket(kind, ticket, lines, userId, options = {}) {
@@ -1432,9 +1628,9 @@ function localSaveTicket(kind, ticket, lines, userId, options = {}) {
     salesperson_ids: (ticket.salesperson_ids || []).filter(Boolean).length
       ? (ticket.salesperson_ids || []).filter(Boolean)
       : (userId ? [userId] : []),
-    vehicle_id: localVehicle?.id || ticket.vehicle_id || null,
-    vehicle_snapshot: localVehicle
-      ? vehicleSnapshotFromFields(
+    // M-16: no VIN = no linked vehicle; cleared fields stay cleared.
+    vehicle_id: localVehicle?.id || null,
+    vehicle_snapshot: vehicleSnapshotFromFields(
           {
             vin: ticket.vehicle_snapshot?.vin || '',
             year: ticket.vehicle_snapshot?.year ?? '',
@@ -1444,10 +1640,11 @@ function localSaveTicket(kind, ticket, lines, userId, options = {}) {
             fleet_unit: ticket.vehicle_snapshot?.fleet_unit || '',
             color: ticket.vehicle_snapshot?.color || '',
               },
-          localVehicle.id
-        ) || ticket.vehicle_snapshot
-      : ticket.vehicle_snapshot,
-    lines: meaningfulLines(lines).map((l, i) => ({ ...l, id: l.id || uid(), quantity: normalizedQuantity(l), description: String(l.description || '').trim(), part_number: String(l.part_number || '').trim(), unit_price: Number(l.unit_price) || 0, labor_amount: roundCents(Number(l.labor_amount) || 0), line_total: lineTotal(l), sort_order: i })),
+          localVehicle?.id || null
+        ),
+    // M-20: walk-ins are always COD.
+    payment_terms: isWalkInTicket(ticket) ? 'COD' : (ticket.payment_terms || 'COD'),
+    lines: meaningfulLines(lines).map((l, i) => ({ ...l, id: l.id || uid(), quantity: normalizedQuantity(l), description: String(l.description || '').trim(), part_number: String(l.part_number || '').trim(), unit_price: normalizedUnitPrice(l), labor_amount: roundCents(Number(l.labor_amount) || 0), line_total: lineTotal(l), sort_order: i })),
     subtotal: totals.subtotal,
     tax_total: totals.taxTotal,
     total: totals.total,
@@ -1603,11 +1800,20 @@ async function sbUploadPhoto(customerId, file, caption, userId) {
 }
 
 async function sbDeletePhoto(photo) {
-  if (photo?.storage_path) {
-    await supabase.storage.from(PHOTO_BUCKET).remove([photo.storage_path])
-  }
-  const { error } = await supabase.from('customer_photos').delete().eq('id', photo.id)
+  // M-7: row first — RLS only lets the uploader or an Admin delete,
+  // and a refused row delete must not leave a broken photo behind.
+  const { data, error } = await supabase.from('customer_photos')
+    .delete().eq('id', photo.id).select('id')
   if (error) throw error
+  if (!data?.length) throw new Error('Only the person who uploaded this photo, or an Admin, can delete it.')
+  if (photo?.storage_path) {
+    const { data: removed, error: removeErr } = await supabase.storage
+      .from(PHOTO_BUCKET).remove([photo.storage_path])
+    if (removeErr || !removed?.length) {
+      return { cleanupWarning: 'Photo removed from the profile, but the stored file could not be cleaned up — an Admin can remove it from storage.' }
+    }
+  }
+  return {}
 }
 
 // --- Customer notes log (mini-CRM) ---
@@ -1871,11 +2077,18 @@ async function sbUploadProductPhoto(productId, file, caption, userId) {
 }
 
 async function sbDeleteProductPhoto(photo) {
-  if (photo?.storage_path) {
-    await supabase.storage.from(PRODUCT_PHOTO_BUCKET).remove([photo.storage_path])
-  }
-  const { error } = await supabase.from('product_photos').delete().eq('id', photo.id)
+  const { data, error } = await supabase.from('product_photos')
+    .delete().eq('id', photo.id).select('id')
   if (error) throw error
+  if (!data?.length) throw new Error('Only the person who uploaded this photo, or an Admin, can delete it.')
+  if (photo?.storage_path) {
+    const { data: removed, error: removeErr } = await supabase.storage
+      .from(PRODUCT_PHOTO_BUCKET).remove([photo.storage_path])
+    if (removeErr || !removed?.length) {
+      return { cleanupWarning: 'Photo removed from the product, but the stored file could not be cleaned up — an Admin can remove it from storage.' }
+    }
+  }
+  return {}
 }
 
 // --- Invoice payments (Phase 3, payments piece) ----------------------------
@@ -2269,12 +2482,14 @@ async function sbReceiveCustomerPayment(customerId, fields, allocations, userId)
 
 async function sbListCustomerCredits(customerId) {
   try {
-    return await sbFetchAll(() => supabase
+    const rows = await sbFetchAll(() => supabase
       .from('customer_credits')
       .select('*')
       .eq('customer_id', customerId)
       .order('created_at', { ascending: true })
       .order('id', { ascending: true }))
+    // M-3: credit_seq breaks created_at ties (absent pre-035).
+    return sortCreditsOldestFirst(rows)
   } catch (err) {
     if (isNotReadyError(err)) throw notReadyError(AR_NOT_READY)
     throw err
@@ -2501,11 +2716,12 @@ async function sbListCreditRefunds(customerId) {
 // being absent; fails soft to empty pre-028 like refunds.
 async function sbListAllCredits() {
   try {
-    return await sbFetchAll(() => supabase
+    const rows = await sbFetchAll(() => supabase
       .from('customer_credits')
       .select('*')
       .order('created_at', { ascending: true })
       .order('id', { ascending: true }))
+    return sortCreditsOldestFirst(rows)
   } catch (err) {
     if (isNotReadyError(err)) return []
     throw err
@@ -2581,6 +2797,7 @@ function localReceiveCustomerPayment(customerId, fields, allocations, userId) {
       created_by: userId || null,
       created_at: now,
     }
+    credit = withLocalCreditSeq(credit)
     lsWrite(LS_CUSTOMER_CREDITS, [...lsRead(LS_CUSTOMER_CREDITS, []), credit])
   }
   const invoices = rows.map((a) => localRecomputeInvoiceBalance(a.invoice_id))
@@ -2588,9 +2805,9 @@ function localReceiveCustomerPayment(customerId, fields, allocations, userId) {
 }
 
 function localListCustomerCredits(customerId) {
-  return lsRead(LS_CUSTOMER_CREDITS, [])
-    .filter((c) => c.customer_id === customerId)
-    .sort((a, b) => String(a.created_at || '').localeCompare(String(b.created_at || '')))
+  return sortCreditsOldestFirst(
+    lsRead(LS_CUSTOMER_CREDITS, []).filter((c) => c.customer_id === customerId)
+  )
 }
 
 function localAddCreditMemo(customerId, fields, userId) {
@@ -2613,8 +2830,9 @@ function localAddCreditMemo(customerId, fields, userId) {
     created_by: userId || null,
     created_at: new Date().toISOString(),
   }
-  lsWrite(LS_CUSTOMER_CREDITS, [...lsRead(LS_CUSTOMER_CREDITS, []), credit])
-  return credit
+  const sequenced = withLocalCreditSeq(credit)
+  lsWrite(LS_CUSTOMER_CREDITS, [...lsRead(LS_CUSTOMER_CREDITS, []), sequenced])
+  return sequenced
 }
 
 function localApplyCredit(invoiceId, amount, userId, options = {}) {
@@ -2700,8 +2918,7 @@ function localVoidCredit(creditId) {
 }
 
 function localListAllCredits() {
-  return lsRead(LS_CUSTOMER_CREDITS, [])
-    .sort((a, b) => String(a.created_at || '').localeCompare(String(b.created_at || '')))
+  return sortCreditsOldestFirst(lsRead(LS_CUSTOMER_CREDITS, []))
 }
 
 function localListCreditRefunds(customerId) {
@@ -3502,13 +3719,14 @@ async function sbSaveTicketRpc(kind, ticket, lines, userId, options) {
     id: ticket.id || null,
     version: ticket.version ?? null,
     customer_id: ticket.customer_id || null,
-    vehicle_id: ticket.vehicle_id || null,
+    // M-16: a cleared VIN unlinks — never send a stale vehicle_id.
+    vehicle_id: normalizeVin(ticket.vehicle_snapshot?.vin) ? (ticket.vehicle_id || null) : null,
     salesperson_ids: (ticket.salesperson_ids || []).filter(Boolean).length
       ? (ticket.salesperson_ids || []).filter(Boolean)
       : (userId ? [userId] : []),
     status: ticket.status,
     po_number: ticket.po_number || null,
-    payment_terms: ticket.payment_terms || 'COD',
+    payment_terms: isWalkInTicket(ticket) ? 'COD' : (ticket.payment_terms || 'COD'),
     customer_notes: ticket.customer_notes || null,
     internal_notes: ticket.internal_notes || null,
     customer_snapshot: ticket.customer_snapshot || null,
@@ -3710,7 +3928,7 @@ function localVoidInvoice(invoice, reason, userId) {
   const paid = assertVoidable(current, payments)
   const now = new Date().toISOString()
   const credits = voidCreditRows(current, payments, reason, userId)
-    .map((c) => ({ ...c, id: uid(), created_at: now }))
+    .map((c) => withLocalCreditSeq({ ...c, id: uid(), created_at: now }))
   if (credits.length) {
     lsWrite(LS_CUSTOMER_CREDITS, [...lsRead(LS_CUSTOMER_CREDITS, []), ...credits])
   }
@@ -3734,6 +3952,22 @@ export const store = {
       // The old single notes box is gone — notes live in the log now, so
       // never persist a `notes` value on the customer record itself.
       const { notes: _oldNotes, ...customerNoNotes } = customer
+      // M-14: local mode has no contacts/addresses tables — embed the
+      // primary contact + billing address on the customer so walk-in
+      // save-as-customer can match by phone/email like Supabase.
+      const primary = (contacts || []).find((c) => c.is_primary) || (contacts || [])[0]
+      if (primary) {
+        customerNoNotes.contact_name = primary.name || customerNoNotes.contact_name || null
+        customerNoNotes.contact_phone = primary.phone || customerNoNotes.contact_phone || null
+        customerNoNotes.contact_email = primary.email || customerNoNotes.contact_email || null
+      }
+      const billing = (addresses || []).find((a) => a.type === 'billing') || (addresses || [])[0]
+      if (billing) {
+        customerNoNotes.address = [billing.line1, billing.line2].filter(Boolean).join(', ') || customerNoNotes.address || null
+        customerNoNotes.city = billing.city || customerNoNotes.city || null
+        customerNoNotes.state = billing.state || customerNoNotes.state || null
+        customerNoNotes.postal_code = billing.postal_code || customerNoNotes.postal_code || null
+      }
       const customers = lsRead(LS_CUSTOMERS, [])
       const now = new Date().toISOString()
       if (customerNoNotes.id) {
@@ -3758,6 +3992,12 @@ export const store = {
       const vehicles = lsRead(LS_VEHICLES, [])
       const now = new Date().toISOString()
       const normalized = normalizeVin(vehicle.vin)
+      // M-15: one record per (customer, VIN) — same rule as the DB index.
+      if (normalized && vehicles.some((v) => v.id !== vehicle.id &&
+          normalizeVin(v.vin) === normalized &&
+          (v.customer_id || null) === (vehicle.customer_id || null))) {
+        throw new Error('That VIN is already on file for this customer — open the existing vehicle record instead of creating a duplicate.')
+      }
       if (vehicle.id) {
         const idx = vehicles.findIndex((v) => v.id === vehicle.id)
         if (idx >= 0 && vehicles[idx].version !== vehicle.version) {
@@ -3788,8 +4028,27 @@ export const store = {
 
   async deleteCustomer(id) {
     if (!supabaseConfigured) {
+      // M-21 local mirror of the Supabase pre-checks.
+      const quotes = lsRead(LS_QUOTES, []).filter((q) => q.customer_id === id).length
+      const invoices = lsRead(LS_INVOICES, []).filter((i) => i.customer_id === id).length
+      const credits = lsRead(LS_CUSTOMER_CREDITS, []).filter((c) => c.customer_id === id).length
+      if (quotes || invoices || credits) {
+        const parts = [
+          quotes ? `${quotes} quote${quotes === 1 ? '' : 's'}` : '',
+          invoices ? `${invoices} invoice${invoices === 1 ? '' : 's'}` : '',
+          credits ? `${credits} credit record${credits === 1 ? '' : 's'}` : '',
+        ].filter(Boolean).join(', ')
+        throw new Error(`This customer cannot be deleted — they have ${parts} on file. Customer history stays; delete is only for records created by mistake with no tickets or credits.`)
+      }
+      const vehicleIds = new Set(lsRead(LS_VEHICLES, []).filter((v) => v.customer_id === id).map((v) => v.id))
+      const linked = [...lsRead(LS_QUOTES, []), ...lsRead(LS_INVOICES, [])]
+        .filter((t) => vehicleIds.has(t.vehicle_id)).length
+      if (linked) {
+        throw new Error(`This customer cannot be deleted — ${linked} ticket${linked === 1 ? '' : 's'} link${linked === 1 ? 's' : ''} to their vehicles. Unlink or delete those tickets first.`)
+      }
       lsWrite(LS_CUSTOMERS, lsRead(LS_CUSTOMERS, []).filter((c) => c.id !== id))
       lsWrite(LS_VEHICLES, lsRead(LS_VEHICLES, []).filter((v) => v.customer_id !== id))
+      lsWrite(LS_CUSTOMER_NOTES, lsRead(LS_CUSTOMER_NOTES, []).filter((n) => n.customer_id !== id))
       return
     }
     return sbDeleteCustomer(id)
@@ -3797,6 +4056,12 @@ export const store = {
 
   async deleteVehicle(id) {
     if (!supabaseConfigured) {
+      const quotes = lsRead(LS_QUOTES, []).filter((q) => q.vehicle_id === id).length
+      const invoices = lsRead(LS_INVOICES, []).filter((i) => i.vehicle_id === id).length
+      if (quotes || invoices) {
+        const total = quotes + invoices
+        throw new Error(`This vehicle cannot be deleted — ${total} ticket${total === 1 ? '' : 's'} (${quotes} quote${quotes === 1 ? '' : 's'}, ${invoices} invoice${invoices === 1 ? '' : 's'}) link${total === 1 ? 's' : ''} to it. The tickets keep their vehicle snapshot either way; delete is only for records created by mistake.`)
+      }
       lsWrite(LS_VEHICLES, lsRead(LS_VEHICLES, []).filter((v) => v.id !== id))
       return
     }
@@ -4096,7 +4361,10 @@ export const store = {
           if (ticket.version != null && rows[idx].version !== ticket.version) {
             throw new VersionConflict('Status change conflict — reload and try again.')
           }
+          const transitionError = ticketStatusTransitionError(kind, rows[idx].status, status, rows[idx])
+          if (transitionError) throw new Error(transitionError)
           const next = { ...rows[idx], status, ...(extra || {}), version: (rows[idx].version || 1) + 1 }
+          if (kind === 'invoice' && isWalkInTicket(rows[idx])) next.payment_terms = 'COD'
           // H-3: a plain flip to Void never strands payments.
           if (kind === 'invoice' && status === 'Void') {
             const paid = voidPaidTotal(localListPayments(ticket.id))
@@ -4121,7 +4389,7 @@ export const store = {
               currentDueDate: rows[idx].due_date,
               currentTerms: rows[idx].payment_terms,
               newStatus: derived.status,
-              newTerms: rows[idx].payment_terms,
+              newTerms: next.payment_terms || rows[idx].payment_terms,
             })
             next.issue_date = dates.issue_date
             next.due_date = dates.due_date
@@ -4288,16 +4556,45 @@ export const store = {
   async deleteTicket(kind, id, isAdmin) {
     if (!isAdmin) throw new Error('Only an Admin can delete a ticket.')
     if (!supabaseConfigured) {
-      const key = kind === 'quote' ? LS_QUOTES : LS_INVOICES
-      lsWrite(key, lsRead(key, []).filter((r) => r.id !== id))
-      // H-3: mirror the Supabase ON DELETE CASCADE — payments and End
-      // of Day added rows go with the invoice, never orphaned (orphans
-      // kept counting as collected cash in local mode).
-      if (kind === 'invoice') {
-        lsWrite(LS_INVOICE_PAYMENTS, lsRead(LS_INVOICE_PAYMENTS, []).filter((p) => p.invoice_id !== id))
-        lsWrite(LS_EOD_ADDED, lsRead(LS_EOD_ADDED, []).filter((r) => r.invoice_id !== id))
+      const quotes = lsRead(LS_QUOTES, [])
+      const invoices = lsRead(LS_INVOICES, [])
+      if (kind === 'quote') {
+        const quote = quotes.find((q) => q.id === id)
+        if (!quote) throw new Error('Quote not found.')
+        // M-11: a converted quote is the invoice's origin record.
+        if (quote.converted_invoice_id || invoices.some((i) => i.quote_id === id)) {
+          throw new Error('This quote was converted to an invoice and cannot be deleted — delete the invoice first if both were created by mistake.')
+        }
+        lsWrite(LS_QUOTES, quotes.filter((r) => r.id !== id))
+        return
       }
+      if (!invoices.some((i) => i.id === id)) throw new Error('Invoice not found.')
+      lsWrite(LS_INVOICES, invoices.filter((r) => r.id !== id))
+      // H-3: mirror the Supabase ON DELETE CASCADE — payments and End
+      // of Day added rows go with the invoice, never orphaned.
+      lsWrite(LS_INVOICE_PAYMENTS, lsRead(LS_INVOICE_PAYMENTS, []).filter((p) => p.invoice_id !== id))
+      lsWrite(LS_EOD_ADDED, lsRead(LS_EOD_ADDED, []).filter((r) => r.invoice_id !== id))
+      // M-11: unlink the source quote so it is visible again instead
+      // of hidden forever behind a dangling converted_invoice_id.
+      lsWrite(LS_QUOTES, quotes.map((q) => (
+        q.converted_invoice_id === id ? { ...q, converted_invoice_id: null } : q
+      )))
       return
+    }
+    if (kind === 'quote') {
+      const { data: quote, error: quoteErr } = await supabase
+        .from('quotes').select('id, converted_invoice_id').eq('id', id).single()
+      if (quoteErr || !quote) throw new Error('Quote not found.')
+      const linkedInvoices = await sbCount('invoices', 'quote_id', id)
+      if (quote.converted_invoice_id || linkedInvoices) {
+        throw new Error('This quote was converted to an invoice and cannot be deleted — delete the invoice first if both were created by mistake.')
+      }
+    } else {
+      // M-11: unlink the source quote first (migration 035 also adds
+      // ON DELETE SET NULL as the atomic backstop).
+      const { error: unlinkErr } = await supabase.from('quotes')
+        .update({ converted_invoice_id: null }).eq('converted_invoice_id', id)
+      if (unlinkErr) throw unlinkErr
     }
     const { error } = await supabase.from(ticketTable(kind)).delete().eq('id', id)
     if (error) throw error
@@ -4327,6 +4624,12 @@ export const store = {
     const { data: clash } = await supabase
       .from('invoices').select('id').eq('number', target).neq('id', id).limit(1)
     if (clash?.length) throw new Error(`${target} is already used by another invoice.`)
+    // M-12: another invoice's previous number stays reserved.
+    const { data: prevClash } = await supabase
+      .from('invoices').select('id').contains('previous_numbers', [target]).neq('id', id).limit(1)
+    if (prevClash?.length) {
+      throw new Error(`${target} was a previous number of another invoice — it stays reserved for searching that invoice. Pick a different number.`)
+    }
     const { error } = await supabase.rpc('admin_renumber_invoice', { p_invoice_id: id, p_new_number: target })
     if (error) throw error
     const { data: updated, error: updErr } = await invoicesRead().select('*').eq('id', id).single()
@@ -4341,9 +4644,9 @@ export const store = {
       const rows = lsRead(LS_PRODUCTS, [])
       if (product.id) {
         const idx = rows.findIndex((r) => r.id === product.id)
-        if (idx >= 0) rows[idx] = { ...rows[idx], ...product, cost: Number(product.cost) || 0, version: (rows[idx].version || 1) + 1 }
+        if (idx >= 0) rows[idx] = { ...rows[idx], ...product, cost: roundCents(Number(product.cost) || 0), version: (rows[idx].version || 1) + 1 }
       } else {
-        rows.push({ ...product, id: uid(), version: 1, cost: Number(product.cost) || 0, active: product.active !== false })
+        rows.push({ ...product, id: uid(), version: 1, cost: roundCents(Number(product.cost) || 0), active: product.active !== false })
       }
       lsWrite(LS_PRODUCTS, rows)
       return rows.find((r) => r.id === product.id) || rows[rows.length - 1]
@@ -4373,6 +4676,7 @@ export const store = {
       const created = rows.map((r) => ({
         id: uid(), company: r.Company, customer_type: 'Retail', tax_exempt: /^(y|yes|true|1)$/i.test(r['Tax Exempt'] || ''),
         payment_terms: r.Terms || 'COD', po_requirements: '',
+        contact_name: r.Contact || r.Company, contact_phone: r.Phone || null, contact_email: r.Email || null,
         version: 1, created_at: now, updated_at: now,
       }))
       lsWrite(LS_CUSTOMERS, [...created, ...customers])

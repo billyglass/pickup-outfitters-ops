@@ -98,5 +98,8 @@ export function normalizeVin(vin) {
 }
 
 export function normalizePhone(phone) {
-  return String(phone || '').replace(/[^0-9]/g, '')
+  const digits = String(phone || '').replace(/[^0-9]/g, '')
+  // M-14: a leading US country code is not part of the subscriber number:
+  // 1-314-892-0032 and (314) 892-0032 are the same phone for matching.
+  return digits.length === 11 && digits.startsWith('1') ? digits.slice(1) : digits
 }

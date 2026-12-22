@@ -4,9 +4,9 @@ import { useCollapsed, CollapseButton } from './CollapsibleCard.jsx'
 
 // Mini-CRM photo gallery on a customer profile. Files live in the private
 // 'customer-photos' Storage bucket and are shown via 1-hour signed URLs —
-// the bucket is never public. Any active user may delete a photo (one
-// confirm, same as the other delete buttons in the app).
-export default function CustomerPhotos({ customerId, userId }) {
+// the bucket is never public. Only the uploader or an Admin may delete a photo
+// (migration 035); everyone active can view and upload.
+export default function CustomerPhotos({ customerId, userId, isAdmin }) {
   const [photos, setPhotos] = useState([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
@@ -68,8 +68,9 @@ export default function CustomerPhotos({ customerId, userId }) {
   async function remove(photo) {
     setError('')
     try {
-      await store.deletePhoto(photo)
+      const result = await store.deletePhoto(photo)
       setPhotos((ps) => ps.filter((p) => p.id !== photo.id))
+      if (result?.cleanupWarning) setError(result.cleanupWarning)
       setConfirmDeleteId(null)
     } catch (err) {
       setError(err.message || 'Delete failed.')
@@ -111,7 +112,7 @@ export default function CustomerPhotos({ customerId, userId }) {
               </a>
               {p.caption && <div className="photo-caption">{p.caption}</div>}
               <div className="photo-actions">
-                {confirmDeleteId === p.id ? (
+                {(isAdmin || (p.created_by && p.created_by === userId)) && (confirmDeleteId === p.id ? (
                   <span>
                     Delete this photo?{' '}
                     <button className="btn danger small" type="button" onClick={() => remove(p)}>Yes, delete</button>{' '}
@@ -119,7 +120,7 @@ export default function CustomerPhotos({ customerId, userId }) {
                   </span>
                 ) : (
                   <button className="btn secondary small" type="button" onClick={() => setConfirmDeleteId(p.id)}>Delete</button>
-                )}
+                ))}
               </div>
             </div>
           ))}

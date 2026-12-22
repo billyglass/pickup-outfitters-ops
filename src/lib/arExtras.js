@@ -141,10 +141,18 @@ export function totalCreditAvailable(credits) {
 }
 
 // Oldest credit first — the order credits get spent in, so the oldest
-// money on account is used up before newer money.
+// money on account is used up before newer money. M-3: created_at can
+// tie (same-transaction credits), and a random UUID must not decide
+// which money is older. credit_seq is the database/local insertion
+// sequence (migration 035); rows from before it fall back to id only
+// after every sequenced row at the same timestamp.
 export function sortCreditsOldestFirst(credits) {
+  const seq = (c) => (Number.isFinite(Number(c?.credit_seq)) && c?.credit_seq != null
+    ? Number(c.credit_seq)
+    : Number.POSITIVE_INFINITY)
   return [...(credits || [])].sort((a, b) =>
     String(a.created_at || '').localeCompare(String(b.created_at || '')) ||
+    (seq(a) - seq(b)) ||
     String(a.id || '').localeCompare(String(b.id || ''))
   )
 }

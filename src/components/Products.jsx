@@ -119,7 +119,7 @@ export default function Products({ data, user, isAdmin, onReload, onError, onAdd
           </form>
         )}
         <ProductNotes productId={p.id} userId={user?.id} profiles={data.profiles || []} />
-        <ProductPhotos productId={p.id} userId={user?.id} />
+        <ProductPhotos productId={p.id} userId={user?.id} isAdmin={isAdmin} />
       </div>
     )
   }

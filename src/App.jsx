@@ -835,7 +835,7 @@ export default function App() {
                 </div>
                 <div className="profile-duo">
                   <CustomerNotes key={selectedCustomer.id} customerId={selectedCustomer.id} userId={user?.id} profiles={data.profiles} />
-                  <CustomerPhotos key={selectedCustomer.id} customerId={selectedCustomer.id} userId={user?.id} />
+                  <CustomerPhotos key={selectedCustomer.id} customerId={selectedCustomer.id} userId={user?.id} isAdmin={isAdmin} />
                 </div>
                 {/* Money (Dec 21): open balance, Receive payment, credits —
                     Admin-only (credit balances are aggregate dollars). */}
