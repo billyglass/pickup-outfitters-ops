@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { store, stableActionKey, clearActionKey } from '../lib/store.js'
 import { fmtDate, money, roundCents, ticketCustomerName, salespersonNamesOf } from '../lib/tickets.js'
-import { invoiceSaleFigures, profitFor, collectRowsForDate, findInvoiceByNumber, billedOnDate, soldSummary, collectedTotals, dayHistory, calendarCells, closeLine } from '../lib/endOfDay.js'
+import { invoiceSaleFigures, profitFor, collectRowsForDate, findInvoiceByNumber, soldOnDate, saleDayOf, firstRealPaymentDays, soldSummary, collectedTotals, dayHistory, calendarCells, closeLine } from '../lib/endOfDay.js'
 import { collectedSummary, isCreditMethod, isVoidInvoicePayment } from '../lib/collected.js'
 import CollapsibleCard from './CollapsibleCard.jsx'
 
@@ -11,8 +11,12 @@ import CollapsibleCard from './CollapsibleCard.jsx'
 //      Cost is the only thing typed in, and Profit $ / % work themselves
 //      out with the sheet's math (Profit = Sale − Cost, % = Profit /
 //      Sale; Labor and Tax are tracked, never in profit).
-//   2. Sold today: a simple auto square — what was billed on the date,
-//      separate from what was collected. No typing.
+//   2. Sold today: a simple auto square — sales counting on the date
+//      (M-5: billed that day, or first paid that day if never billed),
+//      separate from what was collected. No typing. Invoices whose
+//      sale counts on the date also appear as rows above (collected
+//      $0 if unpaid) so the sale/profit lands in that sheet's totals
+//      exactly once; later collection days are cash only.
 // Cost lives per invoice (invoices.cost_of_goods, migration 025) and is
 // entered ONLY here — never on the invoice form, lists, print, or search.
 //
@@ -196,13 +200,23 @@ export default function EndOfDay({ data, today, isAdmin, userId, onReload, onOpe
 
   // One row per invoice with money COLLECTED on the date (bug hunt
   // C-9: real-method payments on non-Void invoices — a credit
-  // application alone gets no auto row), plus any invoice pulled in
-  // by number. An invoice paid twice in one day is one row.
+  // application alone gets no auto row), plus every invoice whose
+  // SALE counts on the date (M-5: billed that day, or first paid that
+  // day if never billed) so the sale/profit lands on that sheet's
+  // totals exactly once, plus any invoice pulled in by number. An
+  // invoice paid twice in one day is one row. A row collected here
+  // whose sale counted on an earlier day shows its Sale/Profit muted
+  // and contributes cash only.
+  const firstPayDays = useMemo(() => firstRealPaymentDays(payments), [payments])
   const rows = useMemo(() => {
     const collected = collectRowsForDate(payments, date, data.invoices || [])
     const autoIds = new Set(collected.map((c) => c.invoiceId))
     const byId = new Map()
     for (const c of collected) byId.set(c.invoiceId, c)
+    for (const inv of soldOnDate(data.invoices || [], firstPayDays, date)) {
+      autoIds.add(inv.id)
+      if (!byId.has(inv.id)) byId.set(inv.id, { invoiceId: inv.id, collected: 0, creditApplied: 0 })
+    }
     // Credit applied that day, per invoice — marked on the row (or on
     // a manually added row) but never counted as collected.
     const creditByInvoice = new Map()
@@ -223,6 +237,12 @@ export default function EndOfDay({ data, today, isAdmin, userId, onReload, onOpe
       // H-5: Draft/Void rows stay visible (cash on a Draft deposit is
       // real) but never count in sale/profit totals.
       const excludedFromProfit = inv.status === 'Draft' || inv.status === 'Void'
+      // M-5: the sale counts once, on its sale day. A collection-day
+      // row after that day is cash only (muted, out of the totals);
+      // cost entry still writes and the profit shows on the sale
+      // day's sheet.
+      const saleDay = excludedFromProfit ? null : saleDayOf(inv, firstPayDays)
+      const countsHere = !excludedFromProfit && saleDay === date
       out.push({
         inv, ...figs,
         collected: entry.collected,
@@ -230,13 +250,15 @@ export default function EndOfDay({ data, today, isAdmin, userId, onReload, onOpe
         cost,
         ...(excludedFromProfit ? { profit: null, pct: null } : profitFor(figs.sale, cost)),
         excludedFromProfit,
+        saleDay,
+        countsHere,
         added: !autoIds.has(id),
       })
     }
     out.sort((a, b) => String(a.inv.number).localeCompare(String(b.inv.number)))
     return out
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [payments, date, addedIds, invoiceById, linesByInvoice, data.invoices, data.settings, costOverrides])
+  }, [payments, firstPayDays, date, addedIds, invoiceById, linesByInvoice, data.invoices, data.settings, costOverrides])
 
   const totals = useMemo(() => collectedTotals(rows), [rows])
   // Net cash collected (C-9): the shared rule for this date — ties to
@@ -248,13 +270,13 @@ export default function EndOfDay({ data, today, isAdmin, userId, onReload, onOpe
   }), [payments, credits, refunds, data.invoices, date])
   const cash = cashSummary.netCollected
   const sold = useMemo(() => {
-    const billed = billedOnDate(data.invoices || [], date)
-    return soldSummary(billed.map((inv) => {
+    const soldInvoices = soldOnDate(data.invoices || [], firstPayDays, date)
+    return soldSummary(soldInvoices.map((inv) => {
       const figs = invoiceSaleFigures(inv, linesByInvoice.get(inv.id), data.settings?.tax_rate)
       return { sale: figs.sale, cost: costOf(inv) }
     }))
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [data.invoices, date, linesByInvoice, data.settings, costOverrides])
+  }, [data.invoices, firstPayDays, date, linesByInvoice, data.settings, costOverrides])
 
   // Past days: every date with anything collected or billed, newest
   // first — pick one to load that day's sheet above.
@@ -414,7 +436,7 @@ export default function EndOfDay({ data, today, isAdmin, userId, onReload, onOpe
         </button>
       </span>
     )}>
-      <p className="muted small">One row per invoice with money collected on this date — real payments only; applying credit doesn&apos;t count again (it was counted when the money arrived), so a credit-only invoice can be added by number below to enter its cost. Sale, Labor, Tax and the rep fill in from the invoice — type in the Cost of the goods and Profit $ and % work themselves out. Cost is saved per invoice and never shows on the invoice itself.</p>
+      <p className="muted small">One row per invoice with money collected on this date — real payments only; applying credit doesn&apos;t count again (it was counted when the money arrived), so a credit-only invoice can be added by number below to enter its cost. Sale, Labor, Tax and the rep fill in from the invoice — type in the Cost of the goods and Profit $ and % work themselves out. Cost is saved per invoice and never shows on the invoice itself. Sale and profit count once, on the billing day (or the first payment day if the invoice was never billed); a later collection day shows the cash only, with the sale greyed out.</p>
       {closeRec && <p className="muted small">{closeLine(closeRec, data.profiles)}</p>}
       {closeMsg && <p className="muted small">{closeMsg}</p>}
       {eodNotReady && <p className="muted small">Added invoices aren&apos;t saving to the day yet — the update is still deploying, so they&apos;ll come off the sheet if you refresh.</p>}
@@ -435,6 +457,9 @@ export default function EndOfDay({ data, today, isAdmin, userId, onReload, onOpe
       {totals.excludedCount > 0 && (
         <p className="muted small">{totals.excludedCount} Draft/Void row{totals.excludedCount === 1 ? '' : 's'} excluded from sale/profit totals.</p>
       )}
+      {totals.countedElsewhere > 0 && (
+        <p className="muted small">{totals.countedElsewhere} row{totals.countedElsewhere === 1 ? '' : 's'} collected here had the sale counted on the billing day — cash only in this sheet&apos;s totals, so summing days never double-counts a sale.</p>
+      )}
       {rows.some((r) => r.estimatedTax) && (
         <p className="muted small">QuickBooks-imported invoices carry no tax split — Sale excludes estimated embedded tax at 7.74% (assumes the full amount was taxable; labor/non-taxable portions make it approximate).</p>
       )}
@@ -452,7 +477,7 @@ export default function EndOfDay({ data, today, isAdmin, userId, onReload, onOpe
       {payLoading ? (
         <p className="muted">Loading payments…</p>
       ) : rows.length === 0 ? (
-        <p className="muted">No payments collected on {fmtDate(date)} yet — add an invoice below to record its cost.</p>
+        <p className="muted">Nothing collected or sold on {fmtDate(date)} yet — add an invoice below to record its cost.</p>
       ) : (
         <div className="table-scroll">
           <table className="list wide">
@@ -466,18 +491,21 @@ export default function EndOfDay({ data, today, isAdmin, userId, onReload, onOpe
                   <td>
                     {ticketCustomerName(r.inv, data.customers)}
                     {r.excludedFromProfit && <div><span className="flag-pill">{r.inv.status} — excluded from profit totals</span></div>}
+                    {!r.excludedFromProfit && !r.countsHere && r.saleDay && (
+                      <div className="muted small">Sale counted {fmtDate(r.saleDay)} — cash only here</div>
+                    )}
                     {r.estimatedTax && <div className="muted small">QB import — tax estimated</div>}
                   </td>
-                  <td className="num">${money(r.sale)}</td>
-                  <td className="num">${money(r.labor)}</td>
-                  <td className="num">${money(r.tax)}{r.estimatedTax ? ' (est.)' : ''}</td>
+                  <td className={r.countsHere || r.excludedFromProfit ? 'num' : 'num muted'}>${money(r.sale)}</td>
+                  <td className={r.countsHere || r.excludedFromProfit ? 'num' : 'num muted'}>${money(r.labor)}</td>
+                  <td className={r.countsHere || r.excludedFromProfit ? 'num' : 'num muted'}>${money(r.tax)}{r.estimatedTax ? ' (est.)' : ''}</td>
                   <td className="num">
                     ${money(r.collected)}
                     {r.creditApplied > 0 && <div className="muted small">+ ${money(r.creditApplied)} credit applied (not counted)</div>}
                   </td>
                   <td className="num"><CostInput value={r.cost} onSave={(cost) => saveCost(r.inv, cost)} /></td>
-                  <td className="num">{r.profit == null ? '—' : `$${money(r.profit)}`}</td>
-                  <td className="num">{r.pct == null ? '—' : `${(r.pct * 100).toFixed(1)}%`}</td>
+                  <td className={r.countsHere || r.excludedFromProfit ? 'num' : 'num muted'}>{r.profit == null ? '—' : `$${money(r.profit)}`}</td>
+                  <td className={r.countsHere || r.excludedFromProfit ? 'num' : 'num muted'}>{r.pct == null ? '—' : `${(r.pct * 100).toFixed(1)}%`}</td>
                   <td>{salespersonNamesOf(r.inv, data.profiles)}</td>
                   <td>{r.added && <button type="button" className="btn secondary small" onClick={() => removeAdded(r.inv.id)} aria-label={`Remove ${r.inv.number} from this sheet`}>×</button>}</td>
                 </tr>
@@ -501,26 +529,26 @@ export default function EndOfDay({ data, today, isAdmin, userId, onReload, onOpe
       </div>
     </CollapsibleCard>
     <CollapsibleCard id="endofday-sold" userId={userId} title={<>Sold today — {fmtDate(date)}</>} label="Sold today">
-      <p className="muted small">Invoices billed on this date — what was sold, separate from what was collected above. No typing here; it just adds up.</p>
+      <p className="muted small">Invoices whose sale counts on this date — billed that day, or first paid that day if never billed. What was sold, separate from what was collected above. No typing here; it just adds up.</p>
       {sold.count === 0 ? (
-        <p className="muted">Nothing billed on {fmtDate(date)} yet.</p>
+        <p className="muted">No sales counted on {fmtDate(date)} yet.</p>
       ) : isAdmin ? (
         <>
           <div className="stat-strip">
-            <div className="stat"><span className="num">{sold.count}</span><span className="label">Invoices billed</span></div>
+            <div className="stat"><span className="num">{sold.count}</span><span className="label">Invoices sold</span></div>
             <div className="stat"><span className="num">${money(sold.totalSold)}</span><span className="label">Total sold</span></div>
             <div className="stat"><span className="num">{sold.totalCost == null ? '—' : `$${money(sold.totalCost)}`}</span><span className="label">Total cost</span></div>
             <div className="stat"><span className="num">{sold.profit == null ? '—' : `$${money(sold.profit)}`}</span><span className="label">Profit</span></div>
             <div className="stat"><span className="num">{sold.pct == null ? '—' : `${(sold.pct * 100).toFixed(1)}%`}</span><span className="label">Margin %</span></div>
           </div>
-          <p className="muted small">Cost entered on {sold.costedCount} of {sold.count} billed.</p>
+          <p className="muted small">Cost entered on {sold.costedCount} of {sold.count} sold.</p>
         </>
       ) : (
-        <p>{sold.count} invoice{sold.count === 1 ? '' : 's'} billed on {fmtDate(date)}.</p>
+        <p>{sold.count} invoice{sold.count === 1 ? '' : 's'} sold on {fmtDate(date)}.</p>
       )}
     </CollapsibleCard>
     <CollapsibleCard id="endofday-past-days" userId={userId} title="Past days" label="Past days">
-      <p className="muted small">Every day with anything collected or billed — pick a date on the calendar or in the list below to load that day&apos;s sheet above. Good for checking historically whether a day like New Year&apos;s Eve was worth being open.</p>
+      <p className="muted small">Every day with anything collected or sold — pick a date on the calendar or in the list below to load that day&apos;s sheet above. Good for checking historically whether a day like New Year&apos;s Eve was worth being open.</p>
       <div style={{ maxWidth: 420 }}>
         <div className="row-between" style={{ marginBottom: 4 }}>
           <button type="button" className="btn secondary small" onClick={() => calStep(-1)} aria-label="Previous month">‹</button>
@@ -558,7 +586,7 @@ export default function EndOfDay({ data, today, isAdmin, userId, onReload, onOpe
             </button>
           ))}
         </div>
-        <p className="muted small" style={{ marginTop: 6 }}>Dots mark days with something collected or billed. Tap a day to load its sheet.</p>
+        <p className="muted small" style={{ marginTop: 6 }}>Dots mark days with something collected or sold. Tap a day to load its sheet.</p>
       </div>
       {payLoading ? (
         <p className="muted">Loading payments…</p>
@@ -567,7 +595,7 @@ export default function EndOfDay({ data, today, isAdmin, userId, onReload, onOpe
       ) : (
         <div className="table-scroll">
           <table className="list">
-            <thead><tr><th className="nowrap">Date</th><th className="num">Collected</th><th className="num">Billed</th>{isAdmin && <><th className="num">Cash</th><th className="num">Sold</th><th className="num">Profit</th><th className="num">%</th></>}</tr></thead>
+            <thead><tr><th className="nowrap">Date</th><th className="num">Collected</th><th className="num">Sold</th>{isAdmin && <><th className="num">Cash</th><th className="num">Sold $</th><th className="num">Profit</th><th className="num">%</th></>}</tr></thead>
             <tbody>
               {history.map((d) => (
                 <tr key={d.date}>
@@ -576,7 +604,7 @@ export default function EndOfDay({ data, today, isAdmin, userId, onReload, onOpe
                     {closedDates.has(d.date) && <span className="pill" style={{ marginLeft: 6 }}>Closed</span>}
                   </td>
                   <td className="num">{d.collectedCount} invoice{d.collectedCount === 1 ? '' : 's'}</td>
-                  <td className="num">{d.billedCount} invoice{d.billedCount === 1 ? '' : 's'}</td>
+                  <td className="num">{d.soldCount} invoice{d.soldCount === 1 ? '' : 's'}</td>
                   {isAdmin && (
                     <>
                       <td className="num">${money(d.cash)}</td>

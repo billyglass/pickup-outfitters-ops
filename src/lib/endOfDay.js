@@ -1,5 +1,5 @@
 import { roundCents, TAX_RATE_DEFAULT, fmtDate, chatTime, shopDayStr, normalizeLineForForm, laborAmount } from './tickets.js'
-import { collectedSummary, isCollectedPayment, isCreditMethod, isVoidInvoicePayment, isUnappliedRemainder, unappliedReceived } from './collected.js'
+import { collectedSummary, isCollectedPayment, isCreditMethod, isVoidInvoicePayment, isUnappliedRemainder, unappliedReceived, isPriorImportPayment } from './collected.js'
 
 // End-of-day sheet (Nov 25, 2026) — pure helpers. Mirrors Bill's
 // spreadsheet exactly: Profit = Sale − Cost, % = Profit / Sale; Labor and
@@ -126,14 +126,57 @@ export function findInvoiceByNumber(invoices, text) {
   }) || null
 }
 
-// Invoices billed on a date — the same definition as the Receivables
-// "Billed today" list: a billing date on that day, and not Draft/Void
-// (H-5: a Draft is still being written and a Void sale never happened;
-// neither counts as sold).
-export function billedOnDate(invoices, date) {
-  return (invoices || []).filter(
-    (inv) => inv.status !== 'Void' && inv.status !== 'Draft' && String(inv.issue_date || '').slice(0, 10) === date
-  )
+// Sale day (bug hunt M-5, Bill's decision Dec 21): an invoice's Sale
+// and Profit count ONCE, on its sale day — the billing date
+// (issue_date) when billed; else the first real payment day (money
+// actually received: non-Credit, positive, and not the QuickBooks
+// prior-payments marker, which is not money received here); else the
+// created date. Later collection days show cash only. Draft/Void
+// have no sale day (H-5: a Draft is still being written, a Void sale
+// never happened) — a Draft deposit is cash only, and when the Draft
+// is billed the sale day becomes the billing date. Note the one
+// moving case: a deposit on an unbilled invoice counts the sale on
+// the deposit day until Complete & bill stamps a billing date, then
+// the sale day is the billing date.
+export function firstRealPaymentDays(payments) {
+  const map = new Map()
+  for (const p of payments || []) {
+    if (!p.invoice_id || isCreditMethod(p.method) || isPriorImportPayment(p)) continue
+    if (!(Number(p.amount) > 0)) continue
+    const d = String(p.payment_date || '').slice(0, 10)
+    if (!d) continue
+    if (!map.has(p.invoice_id) || d < map.get(p.invoice_id)) map.set(p.invoice_id, d)
+  }
+  return map
+}
+
+export function saleDayOf(invoice, firstPayDays) {
+  if (!invoice || invoice.status === 'Draft' || invoice.status === 'Void') return null
+  const issued = String(invoice.issue_date || '').slice(0, 10)
+  if (issued) return issued
+  const paid = firstPayDays && typeof firstPayDays.get === 'function'
+    ? firstPayDays.get(invoice.id)
+    : undefined
+  if (paid) return paid
+  return shopDayStr(invoice.created_at) || null
+}
+
+// Invoices whose sale counts on a date, for the sold square, the
+// sheet's auto rows, and Past days. Requires a real sale event — a
+// billing date or a first real payment that day. The created-date
+// fallback in saleDayOf only decides which sheet a manually added
+// row counts on; an invoice merely created (never billed, never
+// paid) is not "sold" in the square or history yet, which keeps the
+// square, history, and sheet totals reconciled. firstPayDays may be
+// the Map from firstRealPaymentDays or a payments array.
+export function soldOnDate(invoices, firstPayDays, date) {
+  const firstPay = Array.isArray(firstPayDays) ? firstRealPaymentDays(firstPayDays) : firstPayDays
+  return (invoices || []).filter((inv) => {
+    if (inv.status === 'Void' || inv.status === 'Draft') return false
+    const basis = String(inv.issue_date || '').slice(0, 10) ||
+      (firstPay && typeof firstPay.get === 'function' ? firstPay.get(inv.id) : undefined)
+    return basis === date
+  })
 }
 
 // Sold-today square figures from [{ sale, cost }] for the billed invoices.
@@ -156,9 +199,12 @@ export function soldSummary(figures) {
 // yet contributes nothing, and missingCost says how many are still
 // waiting. Draft/Void rows (H-5) are marked excludedFromProfit by the
 // sheet and never contribute sale/cost/profit/labor/tax, cost or not.
+// Rows whose sale counts on another day (M-5, countsHere === false)
+// likewise contribute nothing here — their cash still shows on the
+// row and in Net cash collected — and countedElsewhere says how many.
 // % is total profit / total sale.
 export function collectedTotals(rows) {
-  const eligible = (rows || []).filter((r) => !r.excludedFromProfit)
+  const eligible = (rows || []).filter((r) => !r.excludedFromProfit && r.countsHere !== false)
   const costed = eligible.filter((r) => r.cost != null && Number.isFinite(Number(r.cost)) && Number(r.cost) >= 0)
   const totalSale = roundCents(costed.reduce((s, r) => s + (Number(r.sale) || 0), 0))
   const totalCost = roundCents(costed.reduce((s, r) => s + Number(r.cost), 0))
@@ -173,7 +219,8 @@ export function collectedTotals(rows) {
     totalLabor,
     totalTax,
     missingCost: eligible.length - costed.length,
-    excludedCount: (rows || []).length - eligible.length,
+    countedElsewhere: (rows || []).filter((r) => !r.excludedFromProfit && r.countsHere === false).length,
+    excludedCount: (rows || []).filter((r) => r.excludedFromProfit).length,
     rowCount: (rows || []).length,
   }
 }
@@ -201,7 +248,8 @@ export function calendarCells(year, month, activeDates, todayStr) {
 }
 
 // Past days (Nov 25): one summary per date with any activity — money
-// collected or an invoice billed that day — newest first, capped at
+// collected or a sale counted that day (M-5: billing date, else first
+// real payment day; see soldOnDate) — newest first, capped at
 // the most recent 60 such days so the list never runs away. This is
 // how Bill checks historically whether a day (e.g. New Year's Eve)
 // was worth being open: pick the date and the sheet above loads it.
@@ -236,9 +284,10 @@ export function dayHistory(payments, invoices, linesByInvoice, taxRate, costOf, 
     if (d) moneyDates.add(d)
   }
   for (const d of moneyDates) ensure(d)
+  const firstPay = firstRealPaymentDays(payments)
   for (const inv of invoices || []) {
     if (inv.status === 'Void' || inv.status === 'Draft') continue
-    const d = String(inv.issue_date || '').slice(0, 10)
+    const d = String(inv.issue_date || '').slice(0, 10) || firstPay.get(inv.id)
     if (!d) continue
     const e = ensure(d)
     const lines = linesByInvoice && typeof linesByInvoice.get === 'function' ? linesByInvoice.get(inv.id) : undefined
@@ -252,7 +301,7 @@ export function dayHistory(payments, invoices, linesByInvoice, taxRate, costOf, 
         date: e.date,
         collectedCount: e.collectedIds.size,
         cash: cashCollectedOn(payments, e.date, { credits, refunds, invoices }),
-        billedCount: s.count,
+        soldCount: s.count,
         totalSold: s.totalSold,
         totalCost: s.totalCost,
         profit: s.profit,
