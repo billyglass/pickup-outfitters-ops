@@ -1,6 +1,6 @@
 import { supabase, supabaseConfigured } from './supabase.js'
 import { normalizeVin, normalizePhone } from './csv.js'
-import { computeTotals, cleanLinePayload, lineTotal, roundCents, invoiceDatesOnSave, invoiceBillingDates, todayStr, resolveVehicleUpsert, vehicleSnapshotFromFields, ticketCustomerName, isWalkInTicket, customerSnapshot, customerTypeOf, findCustomerByPhoneOrEmail, deriveInvoiceBalance, overdueInvoiceIds } from './tickets.js'
+import { computeTotals, cleanLinePayload, lineTotal, roundCents, invoiceDatesOnSave, invoiceBillingDates, todayStr, resolveVehicleUpsert, vehicleSnapshotFromFields, ticketCustomerName, isWalkInTicket, customerSnapshot, customerTypeOf, findCustomerByPhoneOrEmail, deriveInvoiceBalance, overdueInvoiceIds, isMeaningfulLine, meaningfulLines, normalizedQuantity, ticketDateStr } from './tickets.js'
 import { titleCaseName } from './names.js'
 import { formatPhone, phoneMatches } from './phones.js'
 import { unclosedAddedDays } from './endOfDay.js'
@@ -444,7 +444,7 @@ async function sbSyncLines(kind, parentId, lines) {
   const toInsert = []
   for (let i = 0; i < (lines || []).length; i++) {
     const line = lines[i]
-    if (!String(line.description || '').trim() && !String(line.part_number || '').trim()) continue
+    if (!isMeaningfulLine(line)) continue // H-2: priced blank-description lines save; truly empty lines drop
     const payload = cleanLinePayload(line, parentId, fk, i)
     if (line.id && existingIds.has(line.id)) {
       keepIds.add(line.id)
@@ -724,6 +724,24 @@ async function sbSetTicketStatus(kind, ticket, status, userId, extra = {}) {
   if (curErr) throw curErr
   const patch = { status, ...extra }
   if (kind === 'invoice' && status === 'Paid') patch.balance_due = 0
+  // H-3: never strand payments by a plain status flip to Void — the
+  // void flow (store.voidInvoice) moves paid money to customer credit.
+  // H-15: issuing a Draft derives Partially Paid / Paid from payments
+  // already on it, exactly like the form save does.
+  if (kind === 'invoice' && (status === 'Void' || status === 'Billed')) {
+    const { data: pays, error: payErr } = await supabase
+      .from('invoice_payments').select('amount').eq('invoice_id', ticket.id)
+    if (payErr) throw payErr
+    const paid = roundCents((pays || []).reduce((sum, p) => sum + (Number(p.amount) || 0), 0))
+    if (status === 'Void' && paid > 0) {
+      throw new Error(`This invoice has $${paid.toFixed(2)} in payments — void it from the Invoices list so the paid amount moves to customer credit instead of being stranded.`)
+    }
+    if (status === 'Billed') {
+      const derived = deriveInvoiceBalance(current.total, paid, 'Billed', true)
+      patch.status = derived.status
+      patch.balance_due = derived.balanceDue
+    }
+  }
   // Issuing an invoice bills it out (Nov 23): the billing date is today
   // and the due date runs from today — COD has no due date. The status
   // becomes 'Billed' (Nov 25), not 'Issued': 'Issued' (shown as Open) is
@@ -737,7 +755,7 @@ async function sbSetTicketStatus(kind, ticket, status, userId, extra = {}) {
       currentIssueDate: current.issue_date,
       currentDueDate: current.due_date,
       currentTerms: current.payment_terms,
-      newStatus: 'Billed',
+      newStatus: patch.status,
       newTerms: current.payment_terms,
     })
     patch.issue_date = dates.issue_date
@@ -1037,7 +1055,19 @@ function localAutoClosePastDays(today) {
   return open
 }
 
-async function sbConvertQuoteToInvoice(quote, quoteLines, userId, state) {
+async function sbConvertQuoteToInvoice(callerQuote, quoteLines, userId, state) {
+  let quote = callerQuote
+  // H-19 (legacy fallback mirror of rpc_convert_quote): re-read the
+  // quote and its lines at convert time — never trust the caller's
+  // possibly stale copy. An edited quote (version moved) or a quote
+  // since marked Lost conflicts instead of converting.
+  const { data: fresh, error: freshErr } = await supabase.from('quotes').select('*').eq('id', quote.id).single()
+  if (freshErr) throw freshErr
+  quote = fresh
+  const { data: freshLines, error: linesErr } = await supabase
+    .from('quote_lines').select('*').eq('quote_id', quote.id).order('sort_order', { ascending: true })
+  if (linesErr) throw linesErr
+  quoteLines = freshLines || []
   // Idempotent: if this quote was already converted, return the existing
   // invoice instead of creating another one.
   if (quote.converted_invoice_id) {
@@ -1049,6 +1079,14 @@ async function sbConvertQuoteToInvoice(quote, quoteLines, userId, state) {
   if (existing) {
     await supabase.from('quotes').update({ converted_invoice_id: existing.id }).eq('id', quote.id)
     return existing
+  }
+  // Version check after the already-converted exits: a replay of a
+  // conversion that already landed returns the invoice, not a conflict.
+  if (quote.version != null && callerQuote?.version != null && quote.version !== callerQuote.version) {
+    throw new VersionConflict('This quote was changed since you opened it — the list has been refreshed. Review the current quote, then convert again.')
+  }
+  if (quote.status !== 'Open') {
+    throw new Error('Only an Open quote can be converted — reopen it first. The list has been refreshed.')
   }
   const totals = computeTotals(quoteLines, state.settings?.tax_rate, quote.labor_lump)
   const number = await sbNextNumber('invoice')
@@ -1113,7 +1151,7 @@ async function sbConvertQuoteToInvoice(quote, quoteLines, userId, state) {
     }
     throw error
   }
-  const payload = (quoteLines || []).map((line, i) => ({
+  const payload = meaningfulLines(quoteLines).map((line, i) => ({
     ...cleanLinePayload(line, invoice.id, 'invoice_id', i),
   }))
   if (payload.length) {
@@ -1344,6 +1382,10 @@ function localRenameInvoice(id, target) {
     ...current,
     number: target,
     previous_numbers: [...(current.previous_numbers || []), current.number],
+    // H-13: mirror the DB version trigger so renumber-then-save sees
+    // the same version bump in local mode as in Supabase mode.
+    version: (current.version || 1) + 1,
+    updated_at: new Date().toISOString(),
   }
   lsWrite(LS_INVOICES, rows)
   return rows[idx]
@@ -1391,7 +1433,7 @@ function localSaveTicket(kind, ticket, lines, userId, options = {}) {
           localVehicle.id
         ) || ticket.vehicle_snapshot
       : ticket.vehicle_snapshot,
-    lines: (lines || []).map((l, i) => ({ ...l, id: l.id || uid(), line_total: lineTotal(l), sort_order: i })),
+    lines: meaningfulLines(lines).map((l, i) => ({ ...l, id: l.id || uid(), quantity: normalizedQuantity(l), description: String(l.description || '').trim(), part_number: String(l.part_number || '').trim(), unit_price: Number(l.unit_price) || 0, labor_amount: roundCents(Number(l.labor_amount) || 0), line_total: lineTotal(l), sort_order: i })),
     subtotal: totals.subtotal,
     tax_total: totals.taxTotal,
     total: totals.total,
@@ -1694,7 +1736,7 @@ function applyTicketFilters(tickets, filters = {}) {
     if (filters.customerId === 'walk-in' && t.customer_id) return false
     if (filters.customerId && filters.customerId !== 'walk-in' && t.customer_id !== filters.customerId) return false
     if (filters.salespersonId && !(t.salesperson_ids || []).includes(filters.salespersonId)) return false
-    const d = t.issue_date || (t.created_at || '').slice(0, 10)
+    const d = ticketDateStr(t)
     if (filters.from && d < filters.from) return false
     if (filters.to && d > filters.to) return false
     return true
@@ -3685,7 +3727,7 @@ async function sbSaveTicketRpc(kind, ticket, lines, userId, options) {
   }
   const linePayloads = []
   ;(lines || []).forEach((line, i) => {
-    if (!String(line.description || '').trim() && !String(line.part_number || '').trim()) return
+    if (!isMeaningfulLine(line)) return // H-2
     const { invoice_id: _fk, quote_id: _qfk, ...payload } =
       cleanLinePayload(line, null, 'invoice_id', i)
     linePayloads.push({ ...payload, id: line.id || null })
@@ -3716,11 +3758,23 @@ async function sbSaveTicketRpc(kind, ticket, lines, userId, options) {
   }
 }
 
-function localConvertQuoteToInvoice(quote, quoteLines, userId, state, options = {}) {
+function localConvertQuoteToInvoice(callerQuote, quoteLines, userId, state, options = {}) {
+  // H-19: re-read the stored quote + lines; an edited (version moved)
+  // or since-Lost quote conflicts instead of converting stale data.
+  const stored = lsRead(LS_QUOTES, []).find((q) => q.id === callerQuote.id)
+  if (!stored) throw new Error('Quote not found.')
+  const quote = stored
+  quoteLines = stored.lines || []
   if (quote.converted_invoice_id) {
     const existing = lsRead(LS_INVOICES, []).find((i) => i.id === quote.converted_invoice_id) || null
-    if (existing && options.bill) return localBillInvoice(existing)
+    if (existing && options.bill && ['Issued', 'Partially Paid'].includes(existing.status)) return localBillInvoice(existing)
     return existing
+  }
+  if (callerQuote.version != null && quote.version !== callerQuote.version) {
+    throw new VersionConflict('This quote was changed since you opened it — the list has been refreshed. Review the current quote, then convert again.')
+  }
+  if (quote.status !== 'Open') {
+    throw new Error('Only an Open quote can be converted — reopen it first. The list has been refreshed.')
   }
   const totals = computeTotals(quoteLines, state.settings?.tax_rate, quote.labor_lump)
   const localVehicle = localUpsertVehicleFromTicket(quote.customer_id, quote.vehicle_snapshot)
@@ -3758,13 +3812,116 @@ function localConvertQuoteToInvoice(quote, quoteLines, userId, state, options = 
     labor_lump: roundCents(Number(quote.labor_lump) || 0),
     subtotal: totals.subtotal, tax_total: totals.taxTotal, total: totals.total, balance_due: totals.total,
     version: 1, created_at: new Date().toISOString(),
-    lines: (quoteLines || []).map((l, i) => ({ ...l, id: uid(), line_total: lineTotal(l), sort_order: i })),
+    lines: meaningfulLines(quoteLines).map((l, i) => ({ ...l, id: uid(), quantity: normalizedQuantity(l), line_total: lineTotal(l), sort_order: i })),
   }
   lsWrite(LS_INVOICES, [invoice, ...lsRead(LS_INVOICES, [])])
   const quotes = lsRead(LS_QUOTES, [])
   const qi = quotes.findIndex((q) => q.id === quote.id)
-  if (qi >= 0) { quotes[qi] = { ...quotes[qi], converted_invoice_id: invoice.id }; lsWrite(LS_QUOTES, quotes) }
+  if (qi >= 0) { quotes[qi] = { ...quotes[qi], converted_invoice_id: invoice.id, version: (quotes[qi].version || 1) + 1, updated_at: new Date().toISOString() }; lsWrite(LS_QUOTES, quotes) }
   return invoice
+}
+
+
+// --- Void with payments (H-3) -------------------------------------------------
+// Voiding a Paid/Partially Paid invoice must never strand the money.
+// The paid amount moves to customer credit: one credit per original
+// payment, so collected-money surfaces keep counting real-method money
+// on the day/method it arrived (the Void invoice's payments themselves
+// never count — batch 4 rule — and the unapplied credits replace them
+// dollar-for-dollar). A Credit-method payment becomes a credit memo
+// instead (it was never new cash; restoring it as unapplied would
+// double-count collected). Walk-in invoices have no customer to credit,
+// so voiding one with payments is blocked until the payments are
+// deleted/refunded or the walk-in is saved as a customer.
+function voidCreditRows(invoice, payments, reason, userId) {
+  return (payments || [])
+    .filter((p) => roundCents(Number(p.amount) || 0) > 0)
+    .map((p) => {
+      const isCredit = String(p.method || '').trim().toLowerCase() === 'credit'
+      return {
+        customer_id: invoice.customer_id,
+        amount: roundCents(Number(p.amount) || 0),
+        amount_used: 0,
+        source: isCredit ? 'credit_memo' : 'unapplied',
+        reference: `Void ${invoice.number || ''}`.trim(),
+        note: `Moved from voided invoice ${invoice.number || ''}${reason ? ` — ${reason}` : ''}`,
+        payment_group_id: isCredit ? null : (p.payment_group_id || null),
+        payment_date: isCredit ? null : (p.payment_date || todayStr()),
+        method: isCredit ? null : (p.method || 'Cash'),
+        refunded_amount: 0,
+        voided: false,
+        created_by: userId || null,
+      }
+    })
+}
+
+function voidPaidTotal(payments) {
+  return roundCents((payments || []).reduce((sum, p) => sum + (Number(p.amount) || 0), 0))
+}
+
+function assertVoidable(invoice, payments) {
+  const paid = voidPaidTotal(payments)
+  if (paid > 0 && !invoice.customer_id) {
+    throw new Error(`This walk-in invoice has $${paid.toFixed(2)} in payments and no customer record to credit. Save the walk-in as a customer first, or delete/refund the payments, then void.`)
+  }
+  return paid
+}
+
+// Legacy (pre-migration-034) void: credits first, then the status flip.
+// Not atomic — that is exactly what rpc_void_invoice fixes — but the
+// money is never stranded: if the flip fails, the credits exist and a
+// retry would double them, so the error says to check the customer
+// profile before retrying. Only reachable in the deploy window.
+async function sbVoidInvoiceLegacy(invoice, reason, userId) {
+  const { data: current, error: curErr } = await invoicesRead().select('*').eq('id', invoice.id).single()
+  if (curErr) throw curErr
+  if (current.status === 'Void') return { invoice: current, credits: [], paidMoved: 0 }
+  const { data: payments, error: payErr } = await supabase
+    .from('invoice_payments').select('*').eq('invoice_id', invoice.id)
+  if (payErr) throw payErr
+  const paid = assertVoidable(current, payments)
+  let credits = []
+  if (paid > 0) {
+    const { data, error } = await supabase.from('customer_credits')
+      .insert(voidCreditRows(current, payments, reason, userId)).select()
+    if (error) throw error
+    credits = data || []
+  }
+  const { data: updated, error: updErr } = await supabase.from('invoices')
+    .update({ status: 'Void', void_reason: reason || null })
+    .eq('id', invoice.id).eq('version', invoice.version ?? current.version)
+    .select(INVOICE_SAFE_COLUMNS).maybeSingle()
+  if (updErr || !updated) {
+    throw new Error(paid > 0
+      ? 'The customer credit was created but the void did not finish — check the customer profile before retrying so the credit is not doubled.'
+      : (updErr?.message || 'Void conflict — reload and try again.'))
+  }
+  return { invoice: withMaskedInvoiceFields(updated), credits, paidMoved: paid }
+}
+
+function localVoidInvoice(invoice, reason, userId) {
+  const rows = lsRead(LS_INVOICES, [])
+  const idx = rows.findIndex((r) => r.id === invoice.id)
+  if (idx < 0) throw new Error('Invoice not found.')
+  const current = rows[idx]
+  if (current.status === 'Void') return { invoice: current, credits: [], paidMoved: 0 }
+  if (invoice.version != null && current.version !== invoice.version) {
+    throw new VersionConflict('Void conflict — this invoice changed since you opened it. Reload and try again.')
+  }
+  const payments = localListPayments(invoice.id)
+  const paid = assertVoidable(current, payments)
+  const now = new Date().toISOString()
+  const credits = voidCreditRows(current, payments, reason, userId)
+    .map((c) => ({ ...c, id: uid(), created_at: now }))
+  if (credits.length) {
+    lsWrite(LS_CUSTOMER_CREDITS, [...lsRead(LS_CUSTOMER_CREDITS, []), ...credits])
+  }
+  rows[idx] = {
+    ...current, status: 'Void', void_reason: reason || null,
+    version: (current.version || 1) + 1, updated_at: now,
+  }
+  lsWrite(LS_INVOICES, rows)
+  return { invoice: rows[idx], credits, paidMoved: paid }
 }
 
 export const store = {
@@ -4142,17 +4299,30 @@ export const store = {
             throw new VersionConflict('Status change conflict — reload and try again.')
           }
           const next = { ...rows[idx], status, ...(extra || {}), version: (rows[idx].version || 1) + 1 }
+          // H-3: a plain flip to Void never strands payments.
+          if (kind === 'invoice' && status === 'Void') {
+            const paid = voidPaidTotal(localListPayments(ticket.id))
+            if (paid > 0) {
+              throw new Error(`This invoice has $${paid.toFixed(2)} in payments — void it from the Invoices list so the paid amount moves to customer credit instead of being stranded.`)
+            }
+          }
           // Issuing an invoice bills it out (Nov 23): the billing date is
           // today and the due date runs from today — COD has no due date. The
-          // status becomes 'Billed' (Nov 25), not 'Issued'.
+          // status becomes 'Billed' (Nov 25), not 'Issued'. H-15: payments
+          // already on the Draft derive Partially Paid / Paid, with the
+          // billing date stamped either way.
           if (kind === 'invoice' && status === 'Billed') {
+            const paid = voidPaidTotal(localListPayments(ticket.id))
+            const derived = deriveInvoiceBalance(rows[idx].total, paid, 'Billed', true)
+            next.status = derived.status
+            next.balance_due = derived.balanceDue
             const dates = invoiceDatesOnSave({
               isNew: false,
               currentStatus: rows[idx].status,
               currentIssueDate: rows[idx].issue_date,
               currentDueDate: rows[idx].due_date,
               currentTerms: rows[idx].payment_terms,
-              newStatus: 'Billed',
+              newStatus: derived.status,
               newTerms: rows[idx].payment_terms,
             })
             next.issue_date = dates.issue_date
@@ -4266,7 +4436,7 @@ export const store = {
     const key = options.idempotencyKey || uid()
     if (!supabaseConfigured) {
       return localIdempotent(key, 'convert_quote',
-        JSON.stringify({ quoteId: quote.id, bill: options.bill === true }),
+        JSON.stringify({ quoteId: quote.id, bill: options.bill === true, v: quote.version ?? null }),
         () => localConvertQuoteToInvoice(quote, quoteLines, userId, state, options))
     }
     return sbRpc('rpc_convert_quote', {
@@ -4275,6 +4445,11 @@ export const store = {
       p_bill: options.bill === true,
       p_tax_rate: state?.settings?.tax_rate ?? 0.0774,
       p_today: todayStr(),
+      // H-19 (migration 034): the version the user was looking at. The
+      // RPC conflicts if the quote was edited since; pre-034 PostgREST
+      // has no such signature and falls back to the re-reading legacy
+      // path below.
+      p_expected_version: quote.version ?? null,
     }, async () => {
       const invoice = await sbConvertQuoteToInvoice(quote, quoteLines, userId, state)
       if (!options.bill) return invoice
@@ -4293,11 +4468,37 @@ export const store = {
     return sbSaveWalkInAsCustomer(kind, ticket, customerType, userId)
   },
 
+  // Void an invoice (H-3): Admin-only. Paid money moves to customer
+  // credit in the same transaction (rpc_void_invoice, migration 034);
+  // a walk-in with payments and no customer record is blocked. Returns
+  // { invoice, credits, paidMoved }.
+  async voidInvoice(invoice, reason, userId, options = {}) {
+    const key = options.idempotencyKey || uid()
+    if (!supabaseConfigured) {
+      return localIdempotent(key, 'void_invoice',
+        JSON.stringify({ id: invoice.id, v: invoice.version ?? null, reason: reason || null }),
+        () => localVoidInvoice(invoice, reason, userId))
+    }
+    return sbRpc('rpc_void_invoice', {
+      p_key: key,
+      p_invoice_id: invoice.id,
+      p_void_reason: reason || null,
+      p_expected_version: invoice.version ?? null,
+    }, () => sbVoidInvoiceLegacy(invoice, reason, userId))
+  },
+
   async deleteTicket(kind, id, isAdmin) {
     if (!isAdmin) throw new Error('Only an Admin can delete a ticket.')
     if (!supabaseConfigured) {
       const key = kind === 'quote' ? LS_QUOTES : LS_INVOICES
       lsWrite(key, lsRead(key, []).filter((r) => r.id !== id))
+      // H-3: mirror the Supabase ON DELETE CASCADE — payments and End
+      // of Day added rows go with the invoice, never orphaned (orphans
+      // kept counting as collected cash in local mode).
+      if (kind === 'invoice') {
+        lsWrite(LS_INVOICE_PAYMENTS, lsRead(LS_INVOICE_PAYMENTS, []).filter((p) => p.invoice_id !== id))
+        lsWrite(LS_EOD_ADDED, lsRead(LS_EOD_ADDED, []).filter((r) => r.invoice_id !== id))
+      }
       return
     }
     const { error } = await supabase.from(ticketTable(kind)).delete().eq('id', id)
@@ -4319,7 +4520,12 @@ export const store = {
     const { data: current, error: curErr } = await supabase
       .from('invoices').select('id, number, previous_numbers').eq('id', id).single()
     if (curErr || !current) throw new Error('Invoice not found.')
-    if (current.number === target) return current
+    if (current.number === target) {
+      // H-13: always return the full current row (version included) so
+      // the open form can adopt it.
+      const { data: full } = await invoicesRead().select('*').eq('id', id).single()
+      return full || current
+    }
     const { data: clash } = await supabase
       .from('invoices').select('id').eq('number', target).neq('id', id).limit(1)
     if (clash?.length) throw new Error(`${target} is already used by another invoice.`)

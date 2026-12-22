@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { store, stableActionKey, clearActionKey } from '../lib/store.js'
-import { isOverdue, duplicateTicket, ticketCustomerName, isWalkInTicket, customerTypeOf, fmtDate, isCodTicket, canEditTicket, salespersonNamesOf, money, vehicleFieldsFromSnapshot, displayInvoiceStatus, canCompleteAndBill, invoiceBillingDates, todayStr } from '../lib/tickets.js'
+import { isOverdue, duplicateTicket, ticketCustomerName, isWalkInTicket, customerTypeOf, fmtDate, isCodTicket, canEditTicket, salespersonNamesOf, money, vehicleFieldsFromSnapshot, displayInvoiceStatus, canCompleteAndBill, invoiceBillingDates, todayStr, ticketDateStr, roundCents } from '../lib/tickets.js'
 import { downloadCsv } from '../lib/csv.js'
 import TicketForm from './TicketForm.jsx'
 import TicketPrint from './TicketPrint.jsx'
@@ -68,13 +68,20 @@ export default function Invoices({ data, user, profile, isAdmin, settings, onRel
   // "Deposit due" pill. Best effort: pre-migration the table doesn't
   // exist yet, so the list just shows no pills.
   const [paidInvoiceIds, setPaidInvoiceIds] = useState(new Set())
+  const [paidByInvoice, setPaidByInvoice] = useState(new Map())
   useEffect(() => {
     let cancelled = false
     const ids = (data.invoices || []).map((i) => i.id)
-    if (!ids.length) { setPaidInvoiceIds(new Set()); return }
+    if (!ids.length) { setPaidInvoiceIds(new Set()); setPaidByInvoice(new Map()); return }
     store.listPaymentsForInvoices(ids)
-      .then((rows) => { if (!cancelled) setPaidInvoiceIds(new Set((rows || []).map((r) => r.invoice_id))) })
-      .catch(() => { if (!cancelled) setPaidInvoiceIds(new Set()) })
+      .then((rows) => {
+        if (cancelled) return
+        setPaidInvoiceIds(new Set((rows || []).map((r) => r.invoice_id)))
+        const totals = new Map()
+        for (const r of rows || []) totals.set(r.invoice_id, roundCents((totals.get(r.invoice_id) || 0) + (Number(r.amount) || 0)))
+        setPaidByInvoice(totals)
+      })
+      .catch(() => { if (!cancelled) { setPaidInvoiceIds(new Set()); setPaidByInvoice(new Map()) } })
     return () => { cancelled = true }
   }, [data.invoices]) // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -89,14 +96,14 @@ export default function Invoices({ data, user, profile, isAdmin, settings, onRel
       if (fCustomer && fCustomer !== 'walk-in' && inv.customer_id !== fCustomer) return false
       if (fSales && !(inv.salesperson_ids || []).includes(fSales)) return false
       if (fStatus && inv.status !== fStatus) return false
-      const d = inv.issue_date || (inv.created_at || '').slice(0, 10)
+      const d = ticketDateStr(inv)
       if (fFrom && d < fFrom) return false
       if (fTo && d > fTo) return false
       if (overdueOnly && !invOverdue(inv)) return false
       return true
     })
     if (sortDir) {
-      const dateOf = (inv) => inv.issue_date || (inv.created_at || '').slice(0, 10) || ''
+      const dateOf = (inv) => ticketDateStr(inv)
       rows.sort((a, b) => (sortDir === 'asc'
         ? (dateOf(a) < dateOf(b) ? -1 : dateOf(a) > dateOf(b) ? 1 : 0)
         : (dateOf(a) > dateOf(b) ? -1 : dateOf(a) < dateOf(b) ? 1 : 0)))
@@ -117,7 +124,7 @@ export default function Invoices({ data, user, profile, isAdmin, settings, onRel
     const rows = filtered.map((inv) => [
       inv.number,
       customerOf(inv),
-      fmtDate(inv.issue_date || (inv.created_at || '').slice(0, 10)),
+      fmtDate(ticketDateStr(inv)),
       inv.due_date ? fmtDate(inv.due_date) : '',
       inv.payment_terms || '',
       displayInvoiceStatus(inv.status),
@@ -173,9 +180,24 @@ export default function Invoices({ data, user, profile, isAdmin, settings, onRel
       })
       clearActionKey(actionKeyRef)
       await onReload()
+      // H-14: billing from the open form closes it (like quote
+      // Complete & bill) — closing print must not return to the stale
+      // pre-bill form with its old status/version.
+      if (opts.fromForm) setEditing(undefined)
       if (updated) setPrinting(updated)
     }
     catch (err) { onError(err.message || 'Billing failed.') } finally { setBusy('') }
+  }
+
+  // Fetch the invoice's payments at void-click time so the confirm
+  // always states the current paid amount (H-3), never a stale list.
+  async function openVoid(inv) {
+    setVoiding(inv)
+    try {
+      const rows = await store.listPayments(inv.id)
+      const paid = roundCents((rows || []).reduce((sum, r) => sum + (Number(r.amount) || 0), 0))
+      setPaidByInvoice((m) => new Map(m).set(inv.id, paid))
+    } catch { /* store.voidInvoice re-checks server-side either way */ }
   }
 
   async function doVoid() {
@@ -183,12 +205,16 @@ export default function Invoices({ data, user, profile, isAdmin, settings, onRel
     setBusy(`void-${voiding.id}`)
     try {
       // Void keeps the record, its number, and its history — it is never
-      // renumbered and its number is never recycled.
-      await store.setTicketStatus('invoice', voiding, 'Void', user?.id, { void_reason: voidReason.trim() }, {
+      // renumbered and its number is never recycled. H-3: paid money
+      // moves to customer credit in the same step, never stranded.
+      const result = await store.voidInvoice(voiding, voidReason.trim(), user?.id, {
         idempotencyKey: stableActionKey(actionKeyRef, JSON.stringify({ a: 'void', id: voiding.id, v: voiding.version, reason: voidReason.trim() })),
       })
       clearActionKey(actionKeyRef)
       setVoiding(null); setVoidReason('')
+      if (result?.paidMoved > 0) {
+        setMsg(`Voided ${voiding.number} and moved $${money(result.paidMoved)} paid to customer credit.`)
+      }
       await onReload()
     } catch (err) { onError(err.message || 'Void failed.') } finally { setBusy('') }
   }
@@ -311,18 +337,30 @@ export default function Invoices({ data, user, profile, isAdmin, settings, onRel
         <p>Numbers are assigned atomically on save from the invoice sequence (INV-1001…), separate from quotes (QT-A1001…). Voiding keeps the record, its number, and its history — numbers are never reused and other records are never renumbered. Admin can rename an invoice from inside its edit form (the old number stays searchable) or delete any invoice from there — deleting one invoice never changes any other invoice's number. Payments: open an invoice and use the Payments section — deposits and partial payments, as many as the customer makes; the balance and status update on their own, and deleting a payment is Admin-only. Duplicate opens a new Draft with everything copied — change the vehicle / VIN for the next fleet unit, then Save.</p>
       </details>
       {msg && <div className="success">{msg}</div>}
-      {voiding && (
+      {voiding && (() => {
+        const paid = paidByInvoice.get(voiding.id) || 0
+        const walkInPaid = paid > 0 && !voiding.customer_id
+        return (
         <div className="card" style={{ border: '2px solid #b3261e' }}>
           <h3 style={{ marginTop: 0 }}>Void invoice {voiding.number}?</h3>
           <p className="muted">Voiding is for issued or paid invoices that must not be deleted. The record, number, and history stay in the system.</p>
+          {paid > 0 && !walkInPaid && (
+            <p><strong>${money(paid)} has been paid on this invoice.</strong> Voiding moves that ${money(paid)} to the customer&apos;s credit — it is never stranded. The payments stay on the voided invoice&apos;s history.</p>
+          )}
+          {walkInPaid && (
+            <p><strong>${money(paid)} has been paid on this walk-in invoice</strong> and there is no customer record to credit. Save the walk-in as a customer first, or delete/refund the payments, then void.</p>
+          )}
           <label>Reason (required)</label>
           <input value={voidReason} onChange={(e) => setVoidReason(e.target.value)} placeholder="e.g. Issued in error — reissued as INV-…" />
           <div className="row" style={{ marginTop: 10 }}>
-            <button className="btn danger" disabled={busy === `void-${voiding.id}`} onClick={doVoid}>Void invoice</button>
+            <button className="btn danger" disabled={busy === `void-${voiding.id}` || walkInPaid} onClick={doVoid}>
+              {paid > 0 && !walkInPaid ? `Void and move $${money(paid)} paid to customer credit` : 'Void invoice'}
+            </button>
             <button className="btn secondary" onClick={() => { setVoiding(null); setVoidReason('') }}>Cancel</button>
           </div>
         </div>
-      )}
+        )
+      })()}
       <div className="row filters" style={{ marginTop: 12 }}>
         <ComboBox
           value={fCustomer}
@@ -379,7 +417,7 @@ export default function Invoices({ data, user, profile, isAdmin, settings, onRel
                 <td className="nowrap"><strong>{inv.number}</strong>{inv.quote_id && <div className="muted small">from quote</div>}{inv.previous_numbers?.length ? <div className="muted small">was {inv.previous_numbers.join(', ')}</div> : ''}</td>
                 <td className="customer" title={customerOf(inv)}>{customerOf(inv)}{isWalkInTicket(inv) && <div className="muted small">Walk-in</div>}</td>
                 <td className="vehicle">{hasVehicle ? <>{ymm}{bedSize ? ` · ${bedSize}` : ''}{color ? ` · ${color}` : ''}<div className="muted small sub">VIN {vin}</div></> : '—'}</td>
-                <td className="nowrap">{fmtDate(inv.issue_date || (inv.created_at || '').slice(0, 10))}</td>
+                <td className="nowrap">{fmtDate(ticketDateStr(inv))}</td>
                 {/* Due date is Admin-only (Nov 24): Sales see the created /
                     issued date and the Overdue count in the header, not a
                     per-invoice due date. The Overdue pill lives in this
@@ -401,7 +439,7 @@ export default function Invoices({ data, user, profile, isAdmin, settings, onRel
                     {inv.status === 'Draft' && <button className="btn secondary small" style={{ whiteSpace: 'nowrap' }} disabled={busy === inv.id} onClick={() => completeAndBill ? issue(inv, { openPrint: true }) : issue(inv)}>{completeAndBill ? 'Complete & bill' : 'Issue'}</button>}
                     {['Issued', 'Partially Paid'].includes(inv.status) && completeAndBill && <button className="btn secondary small" style={{ whiteSpace: 'nowrap' }} disabled={busy === `bill-${inv.id}`} onClick={() => bill(inv)}>Complete &amp; bill</button>}
                     {isAdmin && ['Issued', 'Billed', 'Partially Paid', 'Paid'].includes(inv.status) && (
-                      <button className="btn danger small" onClick={() => setVoiding(inv)}>Void…</button>
+                      <button className="btn danger small" onClick={() => openVoid(inv)}>Void…</button>
                     )}
                   </div>
                 </td>

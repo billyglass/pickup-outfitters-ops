@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react'
 import { store } from '../lib/store.js'
-import { fmtDate, money } from '../lib/tickets.js'
+import { fmtDate, money, ticketDateStr } from '../lib/tickets.js'
 import { agingBucket, agingBucketLabel } from '../lib/arAging.js'
 import { openInvoicesForCustomer, invoiceBalance, statementTotals, recentPayments, totalCreditAvailable, overpaymentCreditForCustomer } from '../lib/arExtras.js'
 import { formatPhone } from '../lib/phones.js'
@@ -113,7 +113,7 @@ export default function CustomerStatement({ customer, contacts, addresses, invoi
             {openInvoices.map((inv) => (
               <tr key={inv.id}>
                 <td>{inv.number}</td>
-                <td>{fmtDate(inv.issue_date || (inv.created_at || '').slice(0, 10))}</td>
+                <td>{fmtDate(ticketDateStr(inv))}</td>
                 <td>{fmtDate(inv.due_date)}</td>
                 <td>${money(inv.total)}</td>
                 <td>${money(invoiceBalance(inv))}</td>

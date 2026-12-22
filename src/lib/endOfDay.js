@@ -1,4 +1,4 @@
-import { computeTotals, roundCents, TAX_RATE_DEFAULT, fmtDate, chatTime } from './tickets.js'
+import { roundCents, TAX_RATE_DEFAULT, fmtDate, chatTime, shopDayStr, normalizeLineForForm, laborAmount } from './tickets.js'
 import { collectedSummary, isCollectedPayment, isCreditMethod, isVoidInvoicePayment, isUnappliedRemainder, unappliedReceived } from './collected.js'
 
 // End-of-day sheet (Nov 25, 2026) — pure helpers. Mirrors Bill's
@@ -9,23 +9,53 @@ import { collectedSummary, isCollectedPayment, isCreditMethod, isVoidInvoicePaym
 // (invoices.cost_of_goods, migration 025) and is entered ONLY on the End
 // of day tab — never on the invoice form.
 
-// Sale / Labor / Tax for one invoice, from its lines. Falls back to the
-// stored row values when the invoice has no lines in the loaded data
-// (the stored subtotal / tax_total / total are the billed figures).
+// Sale / Labor / Tax for one invoice, from its STORED billed figures
+// (H-5) — never recomputed from current lines at today's tax rate, so
+// changing the tax rate or editing lines later cannot rewrite history.
+// Sale = total − tax (parts subtotal + labor); Labor = total −
+// subtotal − tax. Lines are consulted only to split out legacy
+// labor-kind charges that old headers folded into subtotal (sale/profit
+// are unchanged; the Labor column just stops reading $0).
+//
+// QuickBooks open-balance imports store the tax-inclusive amount as
+// subtotal with tax_total 0 — the tax split was never imported. For
+// those (identified by the import marker, untouched since), Sale
+// excludes an ESTIMATED embedded tax at the shop's standard 7.74%
+// rate and estimatedTax flags it for the UI. Limit: this assumes the
+// whole amount was taxable parts; any labor/non-taxable portion makes
+// the estimate overstate tax (understate sale) somewhat. A tax-exempt
+// customer's import is taken at face value. Editing the invoice after
+// import (real tax_total / subtotal split) turns the estimate off.
 export function invoiceSaleFigures(invoice, lines, taxRate = TAX_RATE_DEFAULT) {
-  if (lines && lines.length) {
-    const t = computeTotals(lines, taxRate, invoice?.labor_lump)
-    return {
-      sale: roundCents(t.subtotal + t.labor),
-      labor: t.labor,
-      tax: t.taxTotal,
-    }
+  const subtotal = roundCents(Number(invoice?.subtotal) || 0)
+  const storedTax = roundCents(Number(invoice?.tax_total) || 0)
+  const total = roundCents(Number(invoice?.total) || 0)
+  const isUntouchedImport =
+    String(invoice?.internal_notes || '').includes('Imported from QuickBooks (open balance)') &&
+    storedTax === 0 && subtotal === total && roundCents(Number(invoice?.labor_lump) || 0) === 0
+  if (isUntouchedImport && total > 0 && !invoice?.customer_snapshot?.tax_exempt) {
+    const sale = roundCents(total / (1 + TAX_RATE_DEFAULT))
+    return { sale, labor: 0, tax: roundCents(total - sale), estimatedTax: true }
   }
-  const subtotal = Number(invoice?.subtotal) || 0
-  const tax = Number(invoice?.tax_total) || 0
-  const total = Number(invoice?.total) || 0
-  const labor = Math.max(0, roundCents(total - subtotal - tax))
-  return { sale: roundCents(subtotal + labor), labor, tax }
+  const derivedLabor = roundCents(total - subtotal - storedTax)
+  let labor = derivedLabor
+  if (lines && lines.length) {
+    const lineLabor = roundCents(
+      lines.reduce((sum, l) => sum + laborAmount(normalizeLineForForm(l)), 0) +
+      (Number(invoice?.labor_lump) || 0)
+    )
+    // Legacy headers: labor sits inside subtotal, so derivedLabor is 0
+    // while the lines still know the labor charge. Cap at Sale so a
+    // stale line set can never invent labor beyond the billed sale.
+    const saleCap = roundCents(total - storedTax)
+    if (lineLabor > labor && saleCap > 0) labor = Math.min(lineLabor, saleCap)
+  }
+  return {
+    sale: roundCents(total - storedTax),
+    labor,
+    tax: storedTax,
+    estimatedTax: false,
+  }
 }
 
 // Profit and margin for one sale. A missing cost means "not entered yet"
@@ -97,10 +127,12 @@ export function findInvoiceByNumber(invoices, text) {
 }
 
 // Invoices billed on a date — the same definition as the Receivables
-// "Billed today" list: a billing date on that day, and not Void.
+// "Billed today" list: a billing date on that day, and not Draft/Void
+// (H-5: a Draft is still being written and a Void sale never happened;
+// neither counts as sold).
 export function billedOnDate(invoices, date) {
   return (invoices || []).filter(
-    (inv) => inv.status !== 'Void' && String(inv.issue_date || '').slice(0, 10) === date
+    (inv) => inv.status !== 'Void' && inv.status !== 'Draft' && String(inv.issue_date || '').slice(0, 10) === date
   )
 }
 
@@ -122,9 +154,12 @@ export function soldSummary(figures) {
 // Collected-sheet totals, mirroring the spreadsheet's totals row. Only
 // rows WITH a cost entered contribute to ANY total — a row with no cost
 // yet contributes nothing, and missingCost says how many are still
-// waiting. % is total profit / total sale.
+// waiting. Draft/Void rows (H-5) are marked excludedFromProfit by the
+// sheet and never contribute sale/cost/profit/labor/tax, cost or not.
+// % is total profit / total sale.
 export function collectedTotals(rows) {
-  const costed = (rows || []).filter((r) => r.cost != null && Number.isFinite(Number(r.cost)) && Number(r.cost) >= 0)
+  const eligible = (rows || []).filter((r) => !r.excludedFromProfit)
+  const costed = eligible.filter((r) => r.cost != null && Number.isFinite(Number(r.cost)) && Number(r.cost) >= 0)
   const totalSale = roundCents(costed.reduce((s, r) => s + (Number(r.sale) || 0), 0))
   const totalCost = roundCents(costed.reduce((s, r) => s + Number(r.cost), 0))
   const totalProfit = roundCents(totalSale - totalCost)
@@ -137,7 +172,8 @@ export function collectedTotals(rows) {
     pct: totalSale > 0 ? totalProfit / totalSale : null,
     totalLabor,
     totalTax,
-    missingCost: (rows || []).length - costed.length,
+    missingCost: eligible.length - costed.length,
+    excludedCount: (rows || []).length - eligible.length,
     rowCount: (rows || []).length,
   }
 }
@@ -201,7 +237,7 @@ export function dayHistory(payments, invoices, linesByInvoice, taxRate, costOf, 
   }
   for (const d of moneyDates) ensure(d)
   for (const inv of invoices || []) {
-    if (inv.status === 'Void') continue
+    if (inv.status === 'Void' || inv.status === 'Draft') continue
     const d = String(inv.issue_date || '').slice(0, 10)
     if (!d) continue
     const e = ensure(d)
@@ -249,9 +285,7 @@ export function closeLine(close, profiles) {
   if (!close.closed_by) return 'Closed automatically at end of day'
   const name = (profiles || []).find((p) => p.id === close.closed_by)?.name || 'Unknown'
   if (!close.closed_at) return `Closed by ${name}`
-  const d = new Date(close.closed_at)
-  if (Number.isNaN(d.getTime())) return `Closed by ${name}`
-  const pad = (n) => String(n).padStart(2, '0')
-  const localDay = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
+  const localDay = shopDayStr(close.closed_at)
+  if (!localDay) return `Closed by ${name}`
   return `Closed by ${name} · ${fmtDate(localDay)} ${chatTime(close.closed_at)}`.trim()
 }

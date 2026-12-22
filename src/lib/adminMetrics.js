@@ -11,6 +11,7 @@ import {
   roundCents,
   salespersonIdsOf,
   ticketCustomerName,
+  ticketDateStr,
   todayStr,
 } from './tickets.js'
 
@@ -64,7 +65,7 @@ export function periodBounds(period, today) {
 }
 
 export function ticketDate(ticket) {
-  return ticket?.issue_date || (ticket?.created_at || '').slice(0, 10) || ''
+  return ticketDateStr(ticket)
 }
 
 export function inPeriod(dateStr, start, end) {
@@ -80,9 +81,8 @@ function monthKeyOf(dateStr) {
 }
 
 function addMonth(dateStr, n) {
-  const d = new Date(`${dateStr}T12:00:00`)
-  d.setMonth(d.getMonth() + n)
-  return d.toISOString().slice(0, 10)
+  const [y, m, d] = String(dateStr).split('-').map(Number)
+  return new Date(Date.UTC(y, m - 1 + n, d)).toISOString().slice(0, 10)
 }
 
 // Month keys from start to end, clamped to the last 12 months ending today

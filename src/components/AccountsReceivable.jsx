@@ -26,7 +26,7 @@ export default function AccountsReceivable({ data, today, userId, onOpenInvoice 
   const aging = useMemo(() => (data.invoices || []).filter(isAgingInvoice), [data.invoices])
   const summary = useMemo(() => agingSummary(data.invoices || [], today), [data.invoices, today])
   const billedToday = useMemo(() => (data.invoices || [])
-    .filter((inv) => inv.status !== 'Void' && String(inv.issue_date || '').slice(0, 10) === today)
+    .filter((inv) => inv.status !== 'Void' && inv.status !== 'Draft' && String(inv.issue_date || '').slice(0, 10) === today)
     .sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || ''))), [data.invoices, today])
   const billedTodayTotal = useMemo(() => billedToday.reduce((s, inv) => s + (Number(inv.total) || 0), 0), [billedToday])
 

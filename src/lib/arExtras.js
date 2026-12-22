@@ -6,7 +6,7 @@
 // applied to an invoice or refunded. Pure functions only — the store
 // layer (Supabase + local) and the components share this math so it can
 // never drift between backends.
-import { money, roundCents } from './tickets.js'
+import { money, roundCents, ticketDateStr } from './tickets.js'
 import { agingBucket, daysBetween, OVERPAYMENT_CREDIT_STATUSES } from './arAging.js'
 
 // An invoice can take an allocation / credit application when it is a
@@ -34,7 +34,7 @@ export function isAllocatableInvoice(invoice) {
 // order is stable.
 export function openInvoicesForCustomer(invoices, customerId) {
   if (!customerId) return []
-  const dateKey = (inv) => String(inv.issue_date || inv.created_at || '').slice(0, 10)
+  const dateKey = (inv) => ticketDateStr(inv)
   return (invoices || [])
     .filter((inv) => inv.customer_id === customerId && isAllocatableInvoice(inv))
     .sort((a, b) => {

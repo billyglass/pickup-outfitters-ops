@@ -2,7 +2,7 @@ import { Fragment, useEffect, useMemo, useRef, useState } from 'react'
 import { supabase, supabaseConfigured } from './lib/supabase.js'
 import { getSession, getProfile, signOut, enrollMfa, verifyMfaEnroll, listMfaFactors, updatePassword, isInviteOrRecoveryCallback, clearAuthHash } from './lib/auth.js'
 import { store, globalSearch, stableActionKey, clearActionKey } from './lib/store.js'
-import { customerTypeOf, ticketCustomerName, fmtDate, invoiceFromProduct, salespersonNamesOf, hasNewChatMessages, money, displayInvoiceStatus, canCompleteAndBill, invoiceBillingDates } from './lib/tickets.js'
+import { customerTypeOf, ticketCustomerName, fmtDate, invoiceFromProduct, salespersonNamesOf, hasNewChatMessages, money, displayInvoiceStatus, canCompleteAndBill, invoiceBillingDates, todayStr as shopTodayStr, shopDayStr, ticketDateStr } from './lib/tickets.js'
 import { normalizeVin } from './lib/csv.js'
 import { formatPhone } from './lib/phones.js'
 import { peopleRows, peopleMatchesFilter, companyMatchesFilter, primaryContact, openInvoicesSummary, sortCompaniesAlpha, sortPeopleAlpha, readCustomersViewMap, writeCustomersViewMap, getCustomersView, withCustomersView } from './lib/crm.js'
@@ -349,7 +349,7 @@ export default function App() {
     const dates = invoiceBillingDates(ticket.payment_terms)
     const alreadyBilled = ticket.issue_date
       ? `This invoice was already billed on ${fmtDate(ticket.issue_date)}. Billing it again will move the billing date to today and the due date to ${dates.due_date ? fmtDate(dates.due_date) : 'none (COD)'}`
-      : `The billing date becomes today (${fmtDate(todayStr)}) and the due date becomes ${dates.due_date ? fmtDate(dates.due_date) : 'none (COD)'}`
+      : `The billing date becomes today (${fmtDate(shopToday)}) and the due date becomes ${dates.due_date ? fmtDate(dates.due_date) : 'none (COD)'}`
     const statusNote = ticket.status === 'Issued'
       ? 'The status becomes Billed.'
       : 'The status stays Partially Paid.'
@@ -475,33 +475,24 @@ export default function App() {
   // Dashboard (the sales home page): today's tickets, and the open quotes
   // to chase. Dates use the shop's local day, not UTC — an evening ticket
   // still counts as today.
-  const localDay = (iso) => {
-    if (!iso) return ''
-    const d = new Date(iso)
-    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
-  }
-  // NOTE (Nov 27 bug fix): this local string shadows the tickets.js
-  // todayStr() FUNCTION of the same name — in this file todayStr is a
-  // plain 'YYYY-MM-DD' string, never call it as todayStr(). Calling it
-  // broke search-result Complete & bill silently (it threw before the
-  // confirm ever appeared). The function is deliberately NOT imported.
-  const todayStr = localDay(new Date().toISOString())
+  // H-4: the shop day is America/Chicago, wherever the browser is.
+  const shopToday = shopTodayStr()
   // Today's tickets, split by kind (Nov 25): one list for invoices, one
   // for quotes — Bill wants them separate, not combined.
   const todaysInvoices = data.invoices
-    .filter((t) => localDay(t.created_at || t.issue_date) === todayStr)
+    .filter((t) => shopDayStr(t.created_at || t.issue_date) === shopToday)
     .sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')))
   const todaysQuotes = data.quotes
-    .filter((t) => localDay(t.created_at || t.issue_date) === todayStr)
+    .filter((t) => shopDayStr(t.created_at || t.issue_date) === shopToday)
     .sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')))
   const chaseQuotes = data.quotes
     .filter((q) => q.status === 'Open' && !q.converted_invoice_id)
     .sort((a, b) => {
-      const dueA = a.follow_up_on && a.follow_up_on <= todayStr ? 0 : 1
-      const dueB = b.follow_up_on && b.follow_up_on <= todayStr ? 0 : 1
+      const dueA = a.follow_up_on && a.follow_up_on <= shopToday ? 0 : 1
+      const dueB = b.follow_up_on && b.follow_up_on <= shopToday ? 0 : 1
       if (dueA !== dueB) return dueA - dueB
-      const da = a.issue_date || (a.created_at || '').slice(0, 10) || ''
-      const db = b.issue_date || (b.created_at || '').slice(0, 10) || ''
+      const da = ticketDateStr(a) || ''
+      const db = ticketDateStr(b) || ''
       return da < db ? -1 : da > db ? 1 : 0
     })
 
@@ -624,7 +615,7 @@ export default function App() {
               Job costs, due dates, receivables, payables, and reports are Admin-only and blocked in the database. Product costs are shared with everyone (Nov 19) so any salesman can price a service.
             </p>
             <ShopChat data={data} user={user} isAdmin={isAdmin} hasNewChat={hasNewChat} onChatSeen={handleChatSeen} />
-            <CollapsibleCard id="dashboard-today-invoices" userId={user?.id} title={<>Today's invoices ({todaysInvoices.length})</>} label="Today's invoices" headerExtra={<span className="muted small">{fmtDate(todayStr)}</span>}>
+            <CollapsibleCard id="dashboard-today-invoices" userId={user?.id} title={<>Today's invoices ({todaysInvoices.length})</>} label="Today's invoices" headerExtra={<span className="muted small">{fmtDate(shopToday)}</span>}>
               <p className="muted small">Invoices created today — newest first. View shows the print version; Edit opens the form.</p>
               {todaysInvoices.length === 0 && <p className="muted">No invoices created today yet.</p>}
               {todaysInvoices.map((t) => (
@@ -637,7 +628,7 @@ export default function App() {
                 </div>
               ))}
             </CollapsibleCard>
-            <CollapsibleCard id="dashboard-today-quotes" userId={user?.id} title={<>Today's quotes ({todaysQuotes.length})</>} label="Today's quotes" headerExtra={<span className="muted small">{fmtDate(todayStr)}</span>}>
+            <CollapsibleCard id="dashboard-today-quotes" userId={user?.id} title={<>Today's quotes ({todaysQuotes.length})</>} label="Today's quotes" headerExtra={<span className="muted small">{fmtDate(shopToday)}</span>}>
               <p className="muted small">Quotes created today — newest first. View shows the print version; Edit opens the form.</p>
               {todaysQuotes.length === 0 && <p className="muted">No quotes created today yet.</p>}
               {todaysQuotes.map((t) => (
@@ -655,7 +646,7 @@ export default function App() {
               {chaseQuotes.length === 0 && <p className="muted">No open quotes. Nothing to chase.</p>}
               {chaseQuotes.slice(0, 8).map((q) => (
                 <div key={q.id} className="row-between zebra-row" style={{ borderTop: '1px solid #eee', padding: '8px 0' }}>
-                  <span><strong>{ticketCustomerName(q, data.customers)}</strong> · {q.number} · {salespersonNamesOf(q, data.profiles)} · {q.follow_up_on ? `follow up ${fmtDate(q.follow_up_on)}` : `opened ${fmtDate(q.issue_date || (q.created_at || '').slice(0, 10))}`} · ${money(q.total)}</span>
+                  <span><strong>{ticketCustomerName(q, data.customers)}</strong> · {q.number} · {salespersonNamesOf(q, data.profiles)} · {q.follow_up_on ? `follow up ${fmtDate(q.follow_up_on)}` : `opened ${fmtDate(ticketDateStr(q))}`} · ${money(q.total)}</span>
                   <span>
                     <button className="btn small" onClick={() => openTicket('quote', q.id, 'view')}>View</button>{' '}
                     <button className="btn secondary small" onClick={() => openTicket('quote', q.id, 'edit')}>Edit</button>
@@ -664,9 +655,9 @@ export default function App() {
               ))}
               {chaseQuotes.length > 8 && <p className="muted small">{chaseQuotes.length - 8} more open — see All quotes.</p>}
             </CollapsibleCard>
-            <SalesDashboard data={data} today={todayStr} userId={user?.id} onOpenTicket={openTicket} onOpenCustomer={(id) => { openCustomerProfile(id); setTab('customers') }} onOpenProducts={() => setTab('products')} />
+            <SalesDashboard data={data} today={shopToday} userId={user?.id} onOpenTicket={openTicket} onOpenCustomer={(id) => { openCustomerProfile(id); setTab('customers') }} onOpenProducts={() => setTab('products')} />
             {isAdmin && (
-              <AdminMetrics data={data} today={todayStr} userId={user?.id} onOpenCustomer={(id) => { openCustomerProfile(id); setTab('customers') }} onOpenInvoice={(inv) => openTicket('invoice', inv.id, 'view')} />
+              <AdminMetrics data={data} today={shopToday} userId={user?.id} onOpenCustomer={(id) => { openCustomerProfile(id); setTab('customers') }} onOpenInvoice={(inv) => openTicket('invoice', inv.id, 'view')} />
             )}
           </div>
         )}
@@ -717,7 +708,7 @@ export default function App() {
               <div key={`${r.type}-${r.ticket.id}`} className="result-row">
                 <div>
                   <div className="result-title"><strong>{r.ticket.number}</strong> <span className="pill">{r.type === 'quote' ? 'Quote' : 'Invoice'}</span> <span className="pill">{displayInvoiceStatus(r.ticket.status)}</span></div>
-                  <div className="result-meta">{r.customer} · VIN {r.vin || '—'} · {fmtDate(r.ticket.issue_date || (r.ticket.created_at || '').slice(0, 10))} · {r.salesperson || '—'}</div>
+                  <div className="result-meta">{r.customer} · VIN {r.vin || '—'} · {fmtDate(ticketDateStr(r.ticket))} · {r.salesperson || '—'}</div>
                   <div className="muted small">Matched: {r.match}</div>
                 </div>
                 <div className="result-side">
@@ -786,7 +777,7 @@ export default function App() {
                   contacts={data.contacts}
                   addresses={data.addresses}
                   invoices={profileInvoices}
-                  today={todayStr}
+                  today={shopToday}
                   onClose={() => setStatementCustomerId(null)}
                 />
               ) : (
@@ -851,7 +842,7 @@ export default function App() {
                   <div className="collapse-body" style={collapsedProfileInvoices ? { display: 'none' } : undefined}>
                   {(showAllProfileInvoices ? profileInvoices : profileInvoices.slice(0, 5)).map((t) => (
                     <div key={t.id} className="row-between zebra-row" style={{ borderTop: '1px solid #f0e8de', padding: '8px 0' }}>
-                      <span><strong>{t.number}</strong> · {displayInvoiceStatus(t.status)} · {salespersonNamesOf(t, data.profiles)} · {fmtDate(t.issue_date || (t.created_at || '').slice(0, 10))} · ${money(t.total)}
+                      <span><strong>{t.number}</strong> · {displayInvoiceStatus(t.status)} · {salespersonNamesOf(t, data.profiles)} · {fmtDate(ticketDateStr(t))} · ${money(t.total)}
                       {t.vehicle_snapshot?.vin ? <span className="muted small"> · VIN {t.vehicle_snapshot.vin}</span> : ''}</span>
                       <span>
                         <button className="btn small" onClick={() => openTicket('invoice', t.id, 'view')}>View</button>{' '}
@@ -899,7 +890,7 @@ export default function App() {
                   <div className="collapse-body" style={collapsedProfileQuotes ? { display: 'none' } : undefined}>
                   {(showAllProfileQuotes ? profileQuotes : profileQuotes.slice(0, 5)).map((t) => (
                     <div key={t.id} className="row-between zebra-row" style={{ borderTop: '1px solid #f0e8de', padding: '8px 0' }}>
-                      <span><strong>{t.number}</strong> · {displayInvoiceStatus(t.status)} · {salespersonNamesOf(t, data.profiles)} · {fmtDate(t.issue_date || (t.created_at || '').slice(0, 10))} · ${money(t.total)}
+                      <span><strong>{t.number}</strong> · {displayInvoiceStatus(t.status)} · {salespersonNamesOf(t, data.profiles)} · {fmtDate(ticketDateStr(t))} · ${money(t.total)}
                       {t.vehicle_snapshot?.vin ? <span className="muted small"> · VIN {t.vehicle_snapshot.vin}</span> : ''}</span>
                       <span>
                         <button className="btn small" onClick={() => openTicket('quote', t.id, 'view')}>View</button>{' '}
@@ -1047,7 +1038,7 @@ export default function App() {
                                 {vInvoices.map((inv) => (
                                   <div key={inv.id} className="zebra-row" style={{ borderTop: '1px solid #eee', padding: '6px 0' }}>
                                     <button type="button" onClick={() => openInvoice(inv)} style={{ background: 'none', border: 0, padding: 0, color: 'var(--orange-dark)', textDecoration: 'underline', font: 'inherit', fontWeight: 700, cursor: 'pointer' }}>{inv.number}</button>
-                                    {' '}· {displayInvoiceStatus(inv.status)} · {fmtDate(inv.issue_date || (inv.created_at || '').slice(0, 10))} · {ticketCustomerName(inv, data.customers)} · ${money(inv.total)}
+                                    {' '}· {displayInvoiceStatus(inv.status)} · {fmtDate(ticketDateStr(inv))} · {ticketCustomerName(inv, data.customers)} · ${money(inv.total)}
                                   </div>
                                 ))}
                                 <h4 style={{ margin: '12px 0 4px' }}>Quotes ({vQuotes.length})</h4>
@@ -1055,7 +1046,7 @@ export default function App() {
                                 {vQuotes.map((q) => (
                                   <div key={q.id} className="zebra-row" style={{ borderTop: '1px solid #eee', padding: '6px 0' }}>
                                     <button type="button" onClick={() => openQuote(q)} style={{ background: 'none', border: 0, padding: 0, color: 'var(--orange-dark)', textDecoration: 'underline', font: 'inherit', fontWeight: 700, cursor: 'pointer' }}>{q.number}</button>
-                                    {' '}· {q.status} · {fmtDate(q.issue_date || (q.created_at || '').slice(0, 10))} · {ticketCustomerName(q, data.customers)} · ${money(q.total)}
+                                    {' '}· {q.status} · {fmtDate(ticketDateStr(q))} · {ticketCustomerName(q, data.customers)} · ${money(q.total)}
                                   </div>
                                 ))}
                               </td>
@@ -1082,19 +1073,19 @@ export default function App() {
           <Products data={data} user={user} isAdmin={isAdmin} onReload={loadData} onError={setError} onAddToInvoice={(p) => { setProductInvoicePrefill(invoiceFromProduct(p, user?.id, data.settings)); setTab('invoices') }} />
         )}
         {tab === 'ar' && isAdmin && (
-          <AccountsReceivable data={data} today={todayStr} userId={user?.id} onOpenInvoice={(inv) => openTicket('invoice', inv.id, 'view')} />
+          <AccountsReceivable data={data} today={shopToday} userId={user?.id} onOpenInvoice={(inv) => openTicket('invoice', inv.id, 'view')} />
         )}
         {tab === 'payments' && isAdmin && (
           <Payments data={data} userId={user?.id} onOpenInvoice={(inv) => openTicket('invoice', inv.id, 'view')} />
         )}
         {tab === 'endofday' && (
-          <EndOfDay data={data} today={todayStr} isAdmin={isAdmin} userId={user?.id} onReload={loadData} onOpenInvoice={(inv) => openTicket('invoice', inv.id, 'view')} />
+          <EndOfDay data={data} today={shopToday} isAdmin={isAdmin} userId={user?.id} onReload={loadData} onOpenInvoice={(inv) => openTicket('invoice', inv.id, 'view')} />
         )}
         {tab === 'ap' && isAdmin && (
-          <AccountsPayable data={data} today={todayStr} userId={user?.id} />
+          <AccountsPayable data={data} today={shopToday} userId={user?.id} />
         )}
         {tab === 'reports' && isAdmin && (
-          <Reports data={data} today={todayStr} userId={user?.id} onOpenInvoice={(inv) => openTicket('invoice', inv.id, 'view')} onOpenCustomer={(id) => { openCustomerProfile(id); setTab('customers') }} onJumpTab={setTab} />
+          <Reports data={data} today={shopToday} userId={user?.id} onOpenInvoice={(inv) => openTicket('invoice', inv.id, 'view')} onOpenCustomer={(id) => { openCustomerProfile(id); setTab('customers') }} onJumpTab={setTab} />
         )}
         {tab === 'import' && isAdmin && (
           <>

@@ -81,7 +81,7 @@ export default function SalesDashboard({ data, today, userId, onOpenTicket, onOp
         {m.drafts.map((inv) => (
           <TicketRow
             key={inv.id}
-            left={<><strong>{ticketCustomerName(inv, data.customers)}</strong> · {inv.number} · {salespersonNamesOf(inv, data.profiles)} · {fmtDate((inv.created_at || '').slice(0, 10))}</>}
+            left={<><strong>{ticketCustomerName(inv, data.customers)}</strong> · {inv.number} · {salespersonNamesOf(inv, data.profiles)} · {fmtDate(inv.created_at)}</>}
             onEdit={() => onOpenTicket('invoice', inv.id, 'edit')}
           />
         ))}

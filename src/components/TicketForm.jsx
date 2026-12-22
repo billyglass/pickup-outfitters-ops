@@ -9,7 +9,7 @@ import {
   customerSnapshot,
   vehicleFieldsFromSnapshot, vehicleSnapshotFromFields, findVehicleByVin, vehicleAutofillResult,
   walkInCustomerSnapshot, isWalkInTicket, findCustomerByPhoneOrEmail, customerTypeOf, fmtDate,
-  canEditTicket, salespersonNamesOf, canEditSalespeople, displayInvoiceStatus, canCompleteAndBill,
+  canEditTicket, salespersonNamesOf, canEditSalespeople, displayInvoiceStatus, canCompleteAndBill, isMeaningfulLine, customerPickerError,
 } from '../lib/tickets.js'
 
 const TERMS = ['Due on receipt', 'Net 15', 'Net 30', 'Net 60', 'COD']
@@ -199,6 +199,13 @@ export default function TicketForm({
   // locked for Sales and only Admin can change who's on the ticket.
   // Admin can change them on any editable ticket.
   const salespersonEditable = !readOnly && canEditSalespeople(kind, initial, isAdmin, !initial)
+  // Customer lock (H-12): once an invoice leaves Draft, Sales cannot
+  // change its customer (the DB guard errors — this prevents the trap
+  // in the UI with an explanation). A walk-in invoice may still be
+  // linked to a customer (the guard's one exception). Admin may change
+  // the customer; the snapshot refreshes on save so print bills the
+  // new customer.
+  const customerLocked = !isAdmin && !isQuote && !!initial && initial.status !== 'Draft' && !!initial.customer_id
 
   // Salesperson picker model (Nov 23): salesperson_ids[0] is the ticket
   // OWNER — the dropdown replaces the owner outright (extras are kept);
@@ -277,7 +284,15 @@ export default function TicketForm({
       // Show the new number in the form right away; the ticket itself is
       // untouched — renumber is not an edit, so the saved/unsaved state
       // does not change.
-      setTicket((t) => ({ ...t, number: updated.number, previous_numbers: updated.previous_numbers || t.previous_numbers || [] }))
+      setTicket((t) => ({
+        ...t,
+        number: updated.number,
+        previous_numbers: updated.previous_numbers || t.previous_numbers || [],
+        // H-13: renumber bumps the DB version — adopt it (and
+        // updated_at) or the next Save false-conflicts.
+        version: updated.version ?? t.version,
+        updated_at: updated.updated_at ?? t.updated_at,
+      }))
       setRenumberValue(updated.number)
       setRenumberMsg(`Renumbered to ${updated.number}. The old number is still searchable.`)
       if (onRenumbered) await onRenumbered()
@@ -299,8 +314,13 @@ export default function TicketForm({
     if (walkIn) {
       if (!walkInFields.name.trim()) { setError('Walk-in needs a name.'); return }
       if (!walkInFields.phone.trim()) { setError('Walk-in needs a phone number.'); return }
-    } else if (!ticket.customer_id) { setError('Choose a customer first.'); return }
-    if (!lines.some((l) => String(l.description || '').trim())) { setError('Add at least one line item.'); return }
+    } else {
+      // H-18: typed-but-not-picked text must never save under the
+      // previously selected customer.
+      const pickerErr = customerPickerError(customerQuery, customer)
+      if (pickerErr) { setError(pickerErr); return }
+    }
+    if (!lines.some(isMeaningfulLine) && !(Number(ticket.labor_lump) || 0)) { setError('Add at least one line item.'); return }
     setError('')
     setConflict('')
     setStatus('saving')
@@ -338,11 +358,26 @@ export default function TicketForm({
       // ticket, where the snapshot is kept as it was.
       // Customer-linked: frozen snapshot on frozen tickets, fresh from
       // the customer record otherwise.
+      // H-12: a frozen snapshot survives profile edits, but a DELIBERATE
+      // customer change (Admin on a non-Draft invoice, walk-in linked to
+      // a customer, edited walk-in identity) refreshes it — print must
+      // bill whoever the ticket now belongs to, never silently keep
+      // billing the old customer.
+      const initialWalkIn = !!initial && isWalkInTicket(initial)
+      const customerChanged = !!initial && !prefill && (
+        walkIn !== initialWalkIn ||
+        (!walkIn && (ticket.customer_id || null) !== (initial.customer_id || null)) ||
+        (walkIn && initialWalkIn && (
+          walkInFields.name.trim() !== (initial.customer_snapshot?.contact_name || initial.customer_snapshot?.company || '') ||
+          walkInFields.phone.trim() !== (initial.customer_snapshot?.phone || '') ||
+          walkInFields.email.trim() !== (initial.customer_snapshot?.email || '')
+        ))
+      )
       const snapCustomer = walkIn
-        ? (initial && !prefill && snapshotFrozen && isWalkInTicket(initial)
+        ? (initial && !prefill && snapshotFrozen && initialWalkIn && !customerChanged
             ? initial.customer_snapshot
             : walkInCustomerSnapshot(walkInFields.name, walkInFields.phone, walkInFields.email))
-        : initial && snapshotFrozen
+        : initial && snapshotFrozen && !customerChanged
           ? initial.customer_snapshot
           : customerSnapshot(customer, contacts, addresses)
       // The vehicle snapshot is ALWAYS built from this ticket's own vehicle
@@ -496,8 +531,8 @@ export default function TicketForm({
         <div>
           <label>Customer *</label>
           <div className="row" role="group" aria-label="Customer type">
-            <button type="button" className={walkIn ? 'btn secondary' : 'btn'} disabled={readOnly} onClick={() => { setWalkIn(false); setStatus('unsaved') }}>Pick a customer</button>
-            <button type="button" className={walkIn ? 'btn' : 'btn secondary'} disabled={readOnly} onClick={() => { setWalkIn(true); setStatus('unsaved') }}>Walk-in — no customer record</button>
+            <button type="button" className={walkIn ? 'btn secondary' : 'btn'} disabled={readOnly || customerLocked} onClick={() => { setWalkIn(false); setStatus('unsaved') }}>Pick a customer</button>
+            <button type="button" className={walkIn ? 'btn' : 'btn secondary'} disabled={readOnly || customerLocked} onClick={() => { setWalkIn(true); setStatus('unsaved') }}>Walk-in — no customer record</button>
           </div>
           {walkIn ? (
             <>
@@ -536,7 +571,7 @@ export default function TicketForm({
               <div className="combo" onBlur={(e) => { if (!e.currentTarget.contains(e.relatedTarget)) setCustomerOpen(false) }}>
                 <input
                   value={customerQuery}
-                  disabled={readOnly}
+                  disabled={readOnly || customerLocked}
                   autoComplete="off"
                   placeholder="Type a customer name — e.g. rei…"
                   onFocus={() => { setCustomerOpen(true); setCustomerHi(0) }}
@@ -554,10 +589,10 @@ export default function TicketForm({
                     else if (e.key === 'Escape') { setCustomerOpen(false) }
                   }}
                 />
-                {customerQuery && !readOnly && (
+                {customerQuery && !readOnly && !customerLocked && (
                   <button type="button" className="combo-clear" aria-label="Clear customer" onClick={() => { setCustomerQuery(''); patch({ customer_id: '' }); setCustomerOpen(true) }}>×</button>
                 )}
-                {customerOpen && !readOnly && (
+                {customerOpen && !readOnly && !customerLocked && (
                   <div className="combo-list" role="listbox">
                     {shownSuggestions.length === 0 ? (
                       <div className="combo-item muted">No customers match “{customerQuery.trim()}”. Try fewer letters, or use Walk-in below.</div>
@@ -581,8 +616,15 @@ export default function TicketForm({
                 )}
               </div>
               {customer && <p className="muted small">{customer.payment_terms} · {customer.tax_exempt ? 'Tax exempt' : 'Taxable'}{customer.po_requirements ? ` · PO: ${customer.po_requirements}` : ''}</p>}
+              {customerLocked && <p className="muted small">Customer is locked once the invoice leaves Draft — ask an Admin to change it.</p>}
+              {!walkIn && customer && customerQuery.trim().toLowerCase() !== String(customer.company || '').trim().toLowerCase() && (
+                <p className="muted small">Pick the customer from the list — saving is blocked while the typed name doesn&apos;t match the selected customer ({customer.company}).</p>
+              )}
               {customer?.flag && (
                 <div className="flag-banner" style={{ marginTop: 12 }}>⚠ Flag: <strong>{customer.flag}</strong>{customer.flag_note ? ` — ${customer.flag_note}` : ''}</div>
+              )}
+              {isAdmin && initial && !isQuote && initial.status !== 'Draft' && (ticket.customer_id || null) !== (initial.customer_id || null) && (
+                <div className="warn">Customer changed on an issued invoice — saving re-bills this invoice to {customer?.company || 'the new customer'} and the printed invoice will show them.</div>
               )}
             </>
           )}
@@ -717,7 +759,7 @@ export default function TicketForm({
               <input type="number" min="0" step="0.01" value={line.quantity ?? ''} disabled={readOnly} onChange={(e) => updateLine(i, { quantity: e.target.value === '' ? '' : Number(e.target.value) || 0 })} onBlur={() => { if (line.quantity === '' || line.quantity == null) updateLine(i, { quantity: 1 }) }} />
             </div>
             <div className="line-desc">
-              <label>Description *</label>
+              <label>Description</label>
               <input value={line.description || ''} disabled={readOnly} onChange={(e) => updateLine(i, { description: e.target.value })} />
             </div>
             <div>
@@ -886,7 +928,7 @@ export default function TicketForm({
           ) : (
             <span>
               {!isQuote && ticket.status !== 'Draft' ? (
-                <>Delete {ticket.number}? This invoice is {displayInvoiceStatus(ticket.status)}{Number(ticket.balance_due) > 0 ? <> with a balance due of ${money(Number(ticket.balance_due))}</> : ''} — deleting removes it from accounts receivable and cannot be undone. No other invoice's number changes.</>
+                <>Delete {ticket.number}? This invoice is {displayInvoiceStatus(ticket.status)}{Number(ticket.balance_due) > 0 ? <> with a balance due of ${money(Number(ticket.balance_due))}</> : ''} — deleting removes it from accounts receivable, including its payment history, and cannot be undone. No other invoice's number changes.</>
               ) : (
                 <>Delete this {isQuote ? 'quote' : 'draft invoice'}? This cannot be undone. No other invoice's number changes.</>
               )}{' '}

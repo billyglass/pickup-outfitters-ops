@@ -23,7 +23,7 @@
 // the date/method fall back to the split-payment group's payment rows
 // when the credit carries a payment_group_id, else to the credit's
 // created date and method 'Other'.
-import { roundCents } from './tickets.js'
+import { roundCents, shopDayStr } from './tickets.js'
 
 export const COLLECTED_METHODS = ['Cash', 'Check', 'Card', 'Other']
 export const ALL_METHODS = ['Cash', 'Check', 'Card', 'Credit', 'Other']
@@ -82,7 +82,7 @@ export function unappliedReceived(credit, payments) {
       if (!method) method = normalizeCollectedMethod(sibling.method)
     }
   }
-  if (!date) date = dateOf(credit?.created_at)
+  if (!date) date = shopDayStr(credit?.created_at)
   if (!method || method === 'Credit') method = 'Other'
   return { date, method }
 }

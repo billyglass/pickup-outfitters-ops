@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { store, stableActionKey, clearActionKey } from '../lib/store.js'
-import { ageDays, duplicateTicket, ticketCustomerName, isWalkInTicket, customerTypeOf, fmtDate, canEditTicket, salespersonNamesOf, money, canCompleteAndBill } from '../lib/tickets.js'
+import { ageDays, duplicateTicket, ticketCustomerName, isWalkInTicket, customerTypeOf, fmtDate, canEditTicket, salespersonNamesOf, money, canCompleteAndBill, todayStr, ticketDateStr } from '../lib/tickets.js'
 import TicketForm from './TicketForm.jsx'
 import TicketPrint from './TicketPrint.jsx'
 import ComboBox from './ComboBox.jsx'
@@ -55,7 +55,7 @@ export default function Quotes({ data, user, profile, isAdmin, settings, onReloa
   const openValue = openQuotes.reduce((s, q) => s + Number(q.total || 0), 0)
 
   const filtered = useMemo(() => {
-    const today = new Date().toISOString().slice(0, 10)
+    const today = todayStr() // Chicago shop date (H-4)
     const rows = data.quotes.filter((q) => {
       if (isConverted(q)) return false
       if (view === 'Open' && q.status !== 'Open') return false
@@ -64,7 +64,7 @@ export default function Quotes({ data, user, profile, isAdmin, settings, onReloa
       if (fCustomer && fCustomer !== 'walk-in' && q.customer_id !== fCustomer) return false
       if (fSales && !(q.salesperson_ids || []).includes(fSales)) return false
       if (fAge) {
-        const age = ageDays(q.issue_date || (q.created_at || '').slice(0, 10)) ?? 0
+        const age = ageDays(ticketDateStr(q)) ?? 0
         if (fAge === '<7' && age >= 7) return false
         if (fAge === '7-30' && (age < 7 || age > 30)) return false
         if (fAge === '31-60' && (age < 31 || age > 60)) return false
@@ -74,7 +74,7 @@ export default function Quotes({ data, user, profile, isAdmin, settings, onReloa
     })
     // Sales list order: follow-up due first, then oldest first — the
     // quotes that have waited longest get chased first.
-    const dateOf = (q) => q.issue_date || (q.created_at || '').slice(0, 10) || ''
+    const dateOf = (q) => ticketDateStr(q)
     return rows.sort((a, b) => {
       const dueA = a.follow_up_on && a.follow_up_on <= today ? 0 : 1
       const dueB = b.follow_up_on && b.follow_up_on <= today ? 0 : 1
@@ -106,6 +106,15 @@ export default function Quotes({ data, user, profile, isAdmin, settings, onReloa
   const canConvert = (q) => q.status === 'Open' && !q.converted_invoice_id
   const convertedInvoiceOf = (q) => data.invoices.find((i) => i.id === q.converted_invoice_id) || null
 
+  // H-19: a conversion conflict (quote edited / marked Lost since the
+  // list loaded) refreshes the list instead of converting stale data.
+  async function handleConvertError(err, opts) {
+    clearActionKey(actionKeyRef)
+    if (opts.fromForm) setEditing(undefined)
+    await onReload()
+    onError(err.message || 'Conversion failed.')
+  }
+
   async function convert(q, opts = {}) {
     if (q.converted_invoice_id) {
       const existing = convertedInvoiceOf(q)
@@ -120,7 +129,7 @@ export default function Quotes({ data, user, profile, isAdmin, settings, onReloa
     setConvertedInvoice(null)
     try {
       const invoice = await store.convertQuoteToInvoice(q, linesOf(q.id), user?.id, data, {
-        idempotencyKey: stableActionKey(actionKeyRef, JSON.stringify({ a: 'convert', id: q.id })),
+        idempotencyKey: stableActionKey(actionKeyRef, JSON.stringify({ a: 'convert', id: q.id, v: q.version })),
       })
       clearActionKey(actionKeyRef)
       setConvertedInvoice({ id: invoice.id, number: invoice.number })
@@ -129,7 +138,7 @@ export default function Quotes({ data, user, profile, isAdmin, settings, onReloa
       // success message and the Open invoice button.
       if (opts.fromForm) setEditing(undefined)
       await onReload()
-    } catch (err) { onError(err.message || 'Conversion failed.') } finally { setBusy('') }
+    } catch (err) { await handleConvertError(err, opts) } finally { setBusy('') }
   }
 
   // Complete & bill (Nov 25): the fleet job is done — convert the quote
@@ -161,7 +170,7 @@ export default function Quotes({ data, user, profile, isAdmin, settings, onReloa
       try {
         issued = await store.convertQuoteToInvoice(q, linesOf(q.id), user?.id, data, {
           bill: true,
-          idempotencyKey: stableActionKey(actionKeyRef, JSON.stringify({ a: 'convert-bill', id: q.id })),
+          idempotencyKey: stableActionKey(actionKeyRef, JSON.stringify({ a: 'convert-bill', id: q.id, v: q.version })),
         })
         clearActionKey(actionKeyRef)
       } catch (issueErr) {
@@ -178,7 +187,7 @@ export default function Quotes({ data, user, profile, isAdmin, settings, onReloa
       if (opts.fromForm) setEditing(undefined)
       await onReload()
       if (onOpenInvoice) onOpenInvoice(issued)
-    } catch (err) { onError(err.message || 'Complete & bill failed.') } finally { setBusy('') }
+    } catch (err) { await handleConvertError(err, opts) } finally { setBusy('') }
   }
 
   async function handleDelete(q) {
@@ -314,12 +323,12 @@ export default function Quotes({ data, user, profile, isAdmin, settings, onReloa
         <thead><tr><th className="nowrap">Quote</th><th>Customer</th><th className="nowrap">Date</th><th className="nowrap">Age</th><th className="nowrap">Salesperson</th><th className="nowrap">Status</th><th className="num">Total</th><th></th></tr></thead>
         <tbody>
           {filtered.map((q) => {
-            const age = ageDays(q.issue_date || (q.created_at || '').slice(0, 10))
+            const age = ageDays(ticketDateStr(q))
             return (
               <tr key={q.id}>
                 <td className="nowrap"><strong>{q.number}</strong></td>
                 <td className="customer" title={customerOf(q)}>{customerOf(q)}{isWalkInTicket(q) && <div className="muted small">Walk-in</div>}</td>
-                <td className="nowrap">{fmtDate(q.issue_date || (q.created_at || '').slice(0, 10))}</td>
+                <td className="nowrap">{fmtDate(ticketDateStr(q))}</td>
                 <td className="nowrap">{age ?? '—'}d</td>
                 <td className="nowrap">{namesOf(q)}</td>
                 <td className="nowrap">{q.status}</td>

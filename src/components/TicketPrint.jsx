@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { money, computeTotals, lineTotal, laborAmount, fmtDate, roundCents, printSpacerHeight, displayInvoiceStatus, printDueDate } from '../lib/tickets.js'
+import { money, computeTotals, lineTotal, laborAmount, fmtDate, roundCents, printSpacerHeight, displayInvoiceStatus, printDueDate, meaningfulLines, normalizedQuantity, ticketDateStr } from '../lib/tickets.js'
 import { formatPhone } from '../lib/phones.js'
 
 // Print layout matching Bill's Excel template (quote-invoice.xlsx):
@@ -22,7 +22,20 @@ import { formatPhone } from '../lib/phones.js'
 export default function TicketPrint({ kind, ticket, lines, customer, vehicle, salespersonName, settings, onClose, onEdit, canEdit = true }) {
   const isQuote = kind === 'quote'
   const taxRate = Number(settings?.tax_rate ?? 0.0774)
-  const totals = computeTotals(lines, taxRate, ticket.labor_lump)
+  // Print the STORED billed figures (H-2/H-5): recomputing at today's
+  // tax rate could make the printed total disagree with the balance.
+  // Fall back to recomputation only for a ticket with no stored totals.
+  const computed = computeTotals(lines, taxRate, ticket.labor_lump)
+  const hasStored = ticket.subtotal != null && ticket.tax_total != null && ticket.total != null
+  const totals = hasStored
+    ? {
+        subtotal: roundCents(Number(ticket.subtotal) || 0),
+        taxTotal: roundCents(Number(ticket.tax_total) || 0),
+        labor: roundCents((Number(ticket.total) || 0) - (Number(ticket.subtotal) || 0) - (Number(ticket.tax_total) || 0)),
+        total: roundCents(Number(ticket.total) || 0),
+      }
+    : computed
+  const printLines = meaningfulLines(lines)
   const snapCustomer = ticket.customer_snapshot || {}
   const snapVehicle = ticket.vehicle_snapshot || {}
   const vin = snapVehicle.vin || vehicle?.vin || ''
@@ -102,7 +115,7 @@ export default function TicketPrint({ kind, ticket, lines, customer, vehicle, sa
             {email && <div>Email: {email}</div>}
           </div>
           <div>
-            <div>Date: {fmtDate(ticket.issue_date || (ticket.created_at || '').slice(0, 10))}</div>
+            <div>Date: {fmtDate(ticketDateStr(ticket))}</div>
             {isQuote
               ? <div>Quotation valid until: {fmtDate(ticket.expires_on)}</div>
               : printDueDate(ticket)
@@ -126,9 +139,9 @@ export default function TicketPrint({ kind, ticket, lines, customer, vehicle, sa
         <table className="print-lines">
           <thead><tr><th>Quantity</th><th>Description</th><th>Part Number</th><th>Unit Price</th><th>Amount</th><th>Labor</th></tr></thead>
           <tbody>
-            {(lines || []).map((l, i) => (
+            {printLines.map((l, i) => (
               <tr key={l.id || i}>
-                <td>{Number(l.quantity) || 0}</td>
+                <td>{normalizedQuantity(l)}</td>
                 <td>{l.description}</td>
                 <td>{l.part_number || '—'}</td>
                 <td>${money(l.unit_price)}</td>
@@ -136,7 +149,7 @@ export default function TicketPrint({ kind, ticket, lines, customer, vehicle, sa
                 <td>${money(laborAmount(l))}</td>
               </tr>
             ))}
-            {(lines || []).length === 0 && <tr><td colSpan="6">No line items.</td></tr>}
+            {printLines.length === 0 && <tr><td colSpan="6">No line items.</td></tr>}
           </tbody>
         </table>
         </div>

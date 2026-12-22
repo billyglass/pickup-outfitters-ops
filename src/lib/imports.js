@@ -286,9 +286,8 @@ export function deriveImportedInvoice(invoice, customer) {
     'Net 30'
   let due_date = invoice.dueDate || null
   if (!due_date && payment_terms !== 'COD') {
-    const d = new Date(`${invoice.date}T12:00:00`)
-    d.setDate(d.getDate() + termsDays(payment_terms))
-    due_date = d.toISOString().slice(0, 10)
+    const [y, m, day] = String(invoice.date).split('-').map(Number)
+    due_date = new Date(Date.UTC(y, m - 1, day + termsDays(payment_terms))).toISOString().slice(0, 10)
   }
   if (payment_terms === 'COD' && !invoice.dueDate) due_date = null
   return {

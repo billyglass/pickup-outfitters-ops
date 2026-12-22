@@ -220,11 +220,16 @@ export default function EndOfDay({ data, today, isAdmin, userId, onReload, onOpe
       if (!inv) continue
       const figs = invoiceSaleFigures(inv, linesByInvoice.get(id), data.settings?.tax_rate)
       const cost = costOf(inv)
+      // H-5: Draft/Void rows stay visible (cash on a Draft deposit is
+      // real) but never count in sale/profit totals.
+      const excludedFromProfit = inv.status === 'Draft' || inv.status === 'Void'
       out.push({
         inv, ...figs,
         collected: entry.collected,
         creditApplied: creditByInvoice.get(id) || 0,
-        cost, ...profitFor(figs.sale, cost),
+        cost,
+        ...(excludedFromProfit ? { profit: null, pct: null } : profitFor(figs.sale, cost)),
+        excludedFromProfit,
         added: !autoIds.has(id),
       })
     }
@@ -427,6 +432,12 @@ export default function EndOfDay({ data, today, isAdmin, userId, onReload, onOpe
       {isAdmin && totals.missingCost > 0 && (
         <p className="muted small">Cost missing on {totals.missingCost} row{totals.missingCost === 1 ? '' : 's'} — those rows aren&apos;t in the totals yet.</p>
       )}
+      {totals.excludedCount > 0 && (
+        <p className="muted small">{totals.excludedCount} Draft/Void row{totals.excludedCount === 1 ? '' : 's'} excluded from sale/profit totals.</p>
+      )}
+      {rows.some((r) => r.estimatedTax) && (
+        <p className="muted small">QuickBooks-imported invoices carry no tax split — Sale excludes estimated embedded tax at 7.74% (assumes the full amount was taxable; labor/non-taxable portions make it approximate).</p>
+      )}
       {isAdmin && (
         <p className="muted small">
           Net cash collected {fmtDate(date)}: ${money(cash)}
@@ -452,10 +463,14 @@ export default function EndOfDay({ data, today, isAdmin, userId, onReload, onOpe
                   <td className="nowrap">
                     <button type="button" onClick={() => onOpenInvoice && onOpenInvoice(r.inv)} style={linkStyle}>{r.inv.number}</button>
                   </td>
-                  <td>{ticketCustomerName(r.inv, data.customers)}</td>
+                  <td>
+                    {ticketCustomerName(r.inv, data.customers)}
+                    {r.excludedFromProfit && <div><span className="flag-pill">{r.inv.status} — excluded from profit totals</span></div>}
+                    {r.estimatedTax && <div className="muted small">QB import — tax estimated</div>}
+                  </td>
                   <td className="num">${money(r.sale)}</td>
                   <td className="num">${money(r.labor)}</td>
-                  <td className="num">${money(r.tax)}</td>
+                  <td className="num">${money(r.tax)}{r.estimatedTax ? ' (est.)' : ''}</td>
                   <td className="num">
                     ${money(r.collected)}
                     {r.creditApplied > 0 && <div className="muted small">+ ${money(r.creditApplied)} credit applied (not counted)</div>}

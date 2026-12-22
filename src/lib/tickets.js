@@ -45,16 +45,39 @@ export function printSpacerHeight(topH, bottomH) {
   return gap > 0 ? gap : 0
 }
 
+// Quantity normalization shared by totals and saved payloads: a blank
+// quantity in the form means 1 (it can be cleared while typing); an
+// explicit 0 stays 0. H-2: totals and cleanLinePayload must use this
+// same rule or a priced line can total differently from what saves.
+export function normalizedQuantity(line) {
+  return line?.quantity === '' || line?.quantity == null ? 1 : Number(line.quantity) || 0
+}
+
 // Parts amount for a line: qty x unit price. Discount is gone (Nov 18 —
 // Bill doesn't use it) and is ignored if an old line still carries one.
 export function lineTotal(line) {
-  const qty = Number(line.quantity) || 0
-  return roundCents(qty * (Number(line.unit_price) || 0))
+  return roundCents(normalizedQuantity(line) * (Number(line.unit_price) || 0))
 }
 
 // Flat Labor $ amount on a line (optional, blank/0 is fine). Not taxed.
 export function laborAmount(line) {
   return roundCents(Number(line.labor_amount) || 0)
+}
+
+// A line is meaningful — it counts in totals, prints, and saves — when
+// it carries a description/part number OR money (parts amount or labor).
+// H-2: a priced line with a blank description used to inflate the header
+// total and then be dropped by the Supabase line sync, so print and
+// balance disagreed. Truly empty lines (the blank row the form starts
+// with) are the only ones dropped, everywhere consistently.
+export function isMeaningfulLine(line) {
+  if (!line) return false
+  if (String(line.description || '').trim() || String(line.part_number || '').trim()) return true
+  return lineTotal(line) !== 0 || laborAmount(line) !== 0
+}
+
+export function meaningfulLines(lines) {
+  return (lines || []).filter(isMeaningfulLine)
 }
 
 export function computeTotals(lines, taxRate = TAX_RATE_DEFAULT, laborLump = 0) {
@@ -63,7 +86,7 @@ export function computeTotals(lines, taxRate = TAX_RATE_DEFAULT, laborLump = 0) 
   let subtotal = 0
   let laborLines = 0
   let tax = 0
-  for (const line of lines || []) {
+  for (const line of meaningfulLines(lines)) {
     const parts = lineTotal(line)
     subtotal = roundCents(subtotal + parts)
     laborLines = roundCents(laborLines + laborAmount(line))
@@ -119,15 +142,42 @@ export function emptyLine(taxable = true) {
   }
 }
 
-export function addDays(dateStr, days) {
-  if (!dateStr) return ''
-  const d = new Date(`${dateStr}T12:00:00`)
-  d.setDate(d.getDate() + Number(days || 0))
-  return d.toISOString().slice(0, 10)
+// --- Shop dates (H-4) ------------------------------------------------------
+// The shop is in America/Chicago. Every "today" in the app — payment
+// dates, billing/due dates, quote dates, credit/refund dates, the End
+// of Day sheet, dashboard today, aging — is the Chicago calendar date,
+// never UTC (after 6 p.m. CST the UTC date is already tomorrow, so
+// evening paperwork used to stamp tomorrow and vanish from that day's
+// sheet) and never the viewer's browser zone (Bill may open the app
+// while traveling; the shop day does not move).
+export const SHOP_TIME_ZONE = 'America/Chicago'
+const shopDayFormat = new Intl.DateTimeFormat('en-US', {
+  timeZone: SHOP_TIME_ZONE, year: 'numeric', month: '2-digit', day: '2-digit',
+})
+
+// Chicago calendar date (YYYY-MM-DD) of a timestamp/Date. Date-only
+// strings pass through unchanged. Returns '' for missing/invalid input.
+export function shopDayStr(value) {
+  if (!value) return ''
+  if (typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value)) return value
+  const d = value instanceof Date ? value : new Date(value)
+  if (Number.isNaN(d.getTime())) return ''
+  const parts = {}
+  for (const part of shopDayFormat.formatToParts(d)) parts[part.type] = part.value
+  return `${parts.year}-${parts.month}-${parts.day}`
 }
 
-export function todayStr() {
-  return new Date().toISOString().slice(0, 10)
+export function todayStr(now = new Date()) {
+  return shopDayStr(now)
+}
+
+// Date-only arithmetic in UTC so the result never depends on the
+// viewer's timezone or DST: parse YYYY-MM-DD, add whole days, format.
+export function addDays(dateStr, days) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(dateStr || '').slice(0, 10))
+  if (!m) return ''
+  const d = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]) + Number(days || 0)))
+  return d.toISOString().slice(0, 10)
 }
 
 export function termsDays(terms) {
@@ -156,8 +206,9 @@ export function dueDateFor(issueDate, terms) {
 //    due date are stamped later, by an explicit Complete & bill, so the
 //    terms clock runs from billing, not from creation (equipment wait time
 //    must not eat the terms).
-//  - Draft -> Billed (or Issued/Partially Paid via the payment derive
-//    when a Draft with payments is issued): issue = today (the billing
+//  - Draft -> Billed (or Issued/Partially Paid/Paid via the payment
+//    derive when a Draft with payments is issued — H-15: a paid-in-full
+//    Draft still gets its billing date): issue = today (the billing
 //    date); due = COD ? null : today+terms
 //  - Draft saved as Draft: keep the saved issue_date; due = null
 //  - Issued (or later) edited: keep the saved issue_date and due_date,
@@ -175,7 +226,7 @@ export function invoiceDatesOnSave({ isNew, currentStatus, currentIssueDate, cur
   if (isNew) {
     return { issue_date: null, due_date: null }
   }
-  if (currentStatus === 'Draft' && ['Issued', 'Billed', 'Partially Paid'].includes(newStatus)) {
+  if (currentStatus === 'Draft' && ['Issued', 'Billed', 'Partially Paid', 'Paid'].includes(newStatus)) {
     return { issue_date: today, due_date: dueFor(today, newTerms) }
   }
   if (newStatus === 'Draft') {
@@ -278,20 +329,26 @@ export function filterPayments(payments, { from, to, method, recordedBy } = {}) 
 // only. Date <input> controls are untouched (the browser renders those
 // in the user's locale format already).
 export function fmtDate(iso) {
-  const s = String(iso || '').slice(0, 10)
+  // A full timestamp displays as its Chicago calendar date (H-4: an
+  // evening note/credit used to show tomorrow); a date-only value is
+  // already a calendar date and displays as-is.
+  const s = typeof iso === 'string' && iso.includes('T') ? shopDayStr(iso) : String(iso || '').slice(0, 10)
   const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(s)
   if (!m) return '—'
   return `${Number(m[2])}/${Number(m[3])}/${m[1]}`
 }
 
+// The calendar date a ticket belongs to: its billing/issue date when
+// set, else the Chicago date it was created (H-4 — created_at is a UTC
+// timestamp, so slicing it put evening tickets on tomorrow).
+export function ticketDateStr(ticket) {
+  return ticket?.issue_date || shopDayStr(ticket?.created_at) || ''
+}
+
 // --- Shop chat helpers (pure, no DOM) ---
-// Local calendar day of a timestamp (browser local time — the shop's
-// day, not UTC), same rule as the dashboard's localDay in App.jsx.
+// Chicago calendar day of a timestamp (H-4).
 export function localDayStr(iso) {
-  if (!iso) return ''
-  const d = new Date(iso)
-  if (Number.isNaN(d.getTime())) return ''
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+  return shopDayStr(iso)
 }
 
 // Day-separator label for the chat: Today / Yesterday / M/D/YYYY.
@@ -302,12 +359,12 @@ export function chatDayLabel(day, today) {
   return fmtDate(day)
 }
 
-// Short local time for under a chat bubble, e.g. "4:32 PM".
+// Short shop-local time for under a chat bubble, e.g. "4:32 PM".
 export function chatTime(iso) {
   if (!iso) return ''
   const d = new Date(iso)
   if (Number.isNaN(d.getTime())) return ''
-  return d.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' })
+  return d.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', timeZone: SHOP_TIME_ZONE })
 }
 
 export function isOwnMessage(msg, userId) {
@@ -339,11 +396,14 @@ export function validateChatDraft(body) {
   return ''
 }
 
-export function ageDays(dateStr) {
-  if (!dateStr) return null
-  const d = new Date(`${dateStr}T12:00:00`)
-  const now = new Date()
-  return Math.floor((now - d) / 86400000)
+export function ageDays(dateStr, today = todayStr()) {
+  const day = shopDayStr(dateStr)
+  if (!day || !today) return null
+  const toUtc = (x) => {
+    const [y, m, d] = x.split('-').map(Number)
+    return Date.UTC(y, m - 1, d)
+  }
+  return Math.round((toUtc(today) - toUtc(day)) / 86400000)
 }
 
 export function isOverdue(ticket, today = todayStr()) {
@@ -825,6 +885,21 @@ export function vehicleLabel(vehicle) {
   return [vehicle.year, vehicle.make, vehicle.model].filter(Boolean).join(' ') || 'Vehicle'
 }
 
+// Customer picker guard (H-18): the picker text and the selected
+// customer must agree before save. Typing a different name without
+// picking used to save silently under the previously selected customer.
+// Returns '' when they agree, else the plain-language block message.
+// Walk-in mode never calls this.
+export function customerPickerError(query, customer) {
+  if (!customer) return 'Choose a customer first.'
+  const typed = String(query || '').trim().toLowerCase()
+  const selected = String(customer.company || '').trim().toLowerCase()
+  if (typed !== selected) {
+    return `Pick the customer from the list — "${String(query || '').trim()}" does not match the selected customer (${customer.company}). Nothing was saved.`
+  }
+  return ''
+}
+
 export function cleanLinePayload(line, parentId, parentFk, index) {
   // Only allowed columns, never id/version/timestamps. id is handled by
   // the caller (update by id, or insert without id so Postgres generates it).
@@ -832,7 +907,7 @@ export function cleanLinePayload(line, parentId, parentFk, index) {
   // and normalizes on blur/save — this is the safety net for any path
   // that reaches here with a blank). An explicit 0 stays 0. The line
   // total is computed from the NORMALIZED quantity so qty and total agree.
-  const qty = line.quantity === '' || line.quantity == null ? 1 : Number(line.quantity) || 0
+  const qty = normalizedQuantity(line)
   return {
     [parentFk]: parentId,
     product_id: null, // product picker removed Nov 18 — lines are typed, not picked
