@@ -357,6 +357,30 @@ export function isOverdue(ticket, today = todayStr()) {
   )
 }
 
+// Ids of overdue invoices (bug hunt batch 5, C-5): Sales no longer
+// receive due_date from the database, so the Invoices list header count
+// and Overdue-only filter run off this id set — from
+// rpc_overdue_invoice_ids() in Supabase mode, computed here in local
+// mode and in the pre-migration fallback. Same rule as isOverdue.
+export function overdueInvoiceIds(invoices, today = todayStr()) {
+  return (invoices || []).filter((inv) => isOverdue(inv, today)).map((inv) => inv.id)
+}
+
+// Due date to PRINT on an invoice (batch 5): Admin rows carry the real
+// due_date; Sales rows have it masked to null by the database, so fall
+// back to billing date + terms — which is exactly how the app set it
+// (the DB guard enforces due = issue + terms on every change). COD and
+// unbilled invoices print no due date, as before. Imported invoices
+// whose QuickBooks due date differed from terms print the computed
+// date when a Sales user prints them; Admin prints the stored date.
+export function printDueDate(ticket) {
+  if (!ticket) return null
+  if (ticket.due_date) return ticket.due_date
+  if (!ticket.issue_date) return null
+  if (String(ticket.payment_terms || '').trim().toLowerCase() === 'cod') return null
+  return dueDateFor(ticket.issue_date, ticket.payment_terms)
+}
+
 // Can this user edit this ticket? The exact rules TicketForm enforces
 // (and the DB invoice_guard backs up): Sales edit Open quotes and Draft /
 // Issued / Billed / Partially Paid invoices. Lost quotes and converted

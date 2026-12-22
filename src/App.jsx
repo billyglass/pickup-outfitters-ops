@@ -621,7 +621,7 @@ export default function App() {
               </p>
             )}
             <p className="muted small">
-              Sales users see no revenue, margin, or report data anywhere in this system — those areas are Admin-only and blocked in the database. Product costs are shared with everyone (Nov 19) so any salesman can price a service.
+              Job costs, due dates, receivables, payables, and reports are Admin-only and blocked in the database. Product costs are shared with everyone (Nov 19) so any salesman can price a service.
             </p>
             <ShopChat data={data} user={user} isAdmin={isAdmin} hasNewChat={hasNewChat} onChatSeen={handleChatSeen} />
             <CollapsibleCard id="dashboard-today-invoices" userId={user?.id} title={<>Today's invoices ({todaysInvoices.length})</>} label="Today's invoices" headerExtra={<span className="muted small">{fmtDate(todayStr)}</span>}>

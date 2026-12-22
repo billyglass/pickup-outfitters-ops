@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { money, computeTotals, lineTotal, laborAmount, fmtDate, roundCents, printSpacerHeight, displayInvoiceStatus } from '../lib/tickets.js'
+import { money, computeTotals, lineTotal, laborAmount, fmtDate, roundCents, printSpacerHeight, displayInvoiceStatus, printDueDate } from '../lib/tickets.js'
 import { formatPhone } from '../lib/phones.js'
 
 // Print layout matching Bill's Excel template (quote-invoice.xlsx):
@@ -105,8 +105,8 @@ export default function TicketPrint({ kind, ticket, lines, customer, vehicle, sa
             <div>Date: {fmtDate(ticket.issue_date || (ticket.created_at || '').slice(0, 10))}</div>
             {isQuote
               ? <div>Quotation valid until: {fmtDate(ticket.expires_on)}</div>
-              : ticket.due_date
-                ? <div>Due date: {fmtDate(ticket.due_date)}</div>
+              : printDueDate(ticket)
+                ? <div>Due date: {fmtDate(printDueDate(ticket))}</div>
                 : null}
             {ticket.follow_up_on && <div>Follow-up: {fmtDate(ticket.follow_up_on)}</div>}
           </div>

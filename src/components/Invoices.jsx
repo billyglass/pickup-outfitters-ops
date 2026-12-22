@@ -49,6 +49,12 @@ export default function Invoices({ data, user, profile, isAdmin, settings, onRel
   const [fFrom, setFFrom] = useState('')
   const [fTo, setFTo] = useState('')
   const [overdueOnly, setOverdueOnly] = useState(false)
+  // Overdue without due dates (bug hunt batch 5, C-5): Sales rows carry
+  // due_date = null (masked in the database), so overdue comes from the
+  // id set the store loads via rpc_overdue_invoice_ids. Admin rows carry
+  // the real due date and keep the direct check.
+  const overdueIdSet = useMemo(() => new Set(data.overdueInvoiceIds || []), [data.overdueInvoiceIds])
+  const invOverdue = (inv) => (inv.due_date ? isOverdue(inv) : overdueIdSet.has(inv.id))
   // Issued column sort (Nov 24): '' = the usual order, 'asc' = oldest
   // first, 'desc' = newest first. Clicking the Issued header cycles
   // through them.
@@ -86,7 +92,7 @@ export default function Invoices({ data, user, profile, isAdmin, settings, onRel
       const d = inv.issue_date || (inv.created_at || '').slice(0, 10)
       if (fFrom && d < fFrom) return false
       if (fTo && d > fTo) return false
-      if (overdueOnly && !isOverdue(inv)) return false
+      if (overdueOnly && !invOverdue(inv)) return false
       return true
     })
     if (sortDir) {
@@ -96,11 +102,11 @@ export default function Invoices({ data, user, profile, isAdmin, settings, onRel
         : (dateOf(a) > dateOf(b) ? -1 : dateOf(a) < dateOf(b) ? 1 : 0)))
     }
     return rows
-  }, [data.invoices, fCustomer, fSales, fStatus, fFrom, fTo, overdueOnly, sortDir])
+  }, [data.invoices, fCustomer, fSales, fStatus, fFrom, fTo, overdueOnly, sortDir, overdueIdSet])
 
   const open = data.invoices.filter((i) => ['Draft', 'Issued', 'Billed', 'Partially Paid'].includes(i.status))
   const openValue = open.reduce((s, i) => s + Number(i.balance_due ?? i.total ?? 0), 0)
-  const overdue = data.invoices.filter((i) => isOverdue(i))
+  const overdue = data.invoices.filter((i) => invOverdue(i))
 
   // CSV export (Dec 21): QuickBooks-labeled columns, plain 1234.56
   // amounts, exactly the rows the current filters show. Admin-only —
@@ -362,7 +368,7 @@ export default function Invoices({ data, user, profile, isAdmin, settings, onRel
             // No vehicle at all on the ticket: one dash, not a dash plus a
             // "VIN —" line underneath it (Nov 25 cleanup).
             const hasVehicle = ymm !== '—' || vin !== '—' || bedSize !== '' || color !== ''
-            const overdue = isOverdue(inv)
+            const overdue = invOverdue(inv)
             const depositDue = ['Draft', 'Issued', 'Billed'].includes(inv.status) && isCodTicket(inv) && !paidInvoiceIds.has(inv.id)
             // Complete & bill (Nov 25): a Draft invoice for a fleet/terms
             // account issues under that label (same action, plus the print

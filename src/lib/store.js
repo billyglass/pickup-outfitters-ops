@@ -1,6 +1,6 @@
 import { supabase, supabaseConfigured } from './supabase.js'
 import { normalizeVin, normalizePhone } from './csv.js'
-import { computeTotals, cleanLinePayload, lineTotal, roundCents, invoiceDatesOnSave, invoiceBillingDates, todayStr, resolveVehicleUpsert, vehicleSnapshotFromFields, ticketCustomerName, isWalkInTicket, customerSnapshot, customerTypeOf, findCustomerByPhoneOrEmail, deriveInvoiceBalance } from './tickets.js'
+import { computeTotals, cleanLinePayload, lineTotal, roundCents, invoiceDatesOnSave, invoiceBillingDates, todayStr, resolveVehicleUpsert, vehicleSnapshotFromFields, ticketCustomerName, isWalkInTicket, customerSnapshot, customerTypeOf, findCustomerByPhoneOrEmail, deriveInvoiceBalance, overdueInvoiceIds } from './tickets.js'
 import { titleCaseName } from './names.js'
 import { formatPhone, phoneMatches } from './phones.js'
 import { unclosedAddedDays } from './endOfDay.js'
@@ -122,6 +122,43 @@ async function sbRpc(name, args, legacy) {
   return data
 }
 
+// --- Invoice reads (bug hunt batch 5, C-5) ----------------------------------
+// cost_of_goods and due_date are hidden from Sales in the database
+// (migration 033): the base invoices table no longer grants SELECT on
+// those columns to anyone via the API, and reads go through the
+// invoices_read view, which masks them for non-Admins (cost stays
+// visible on today's End of Day sheet). Until migration 033 runs the
+// view does not exist, so reads fall back to the base table — the
+// deploy-then-migrate window behaves exactly as before.
+const INVOICE_SAFE_COLUMNS =
+  'id, number, previous_numbers, idempotency_key, quote_id, customer_id, ' +
+  'vehicle_id, salesperson_id, salesperson_ids, created_by, status, ' +
+  'issue_date, po_number, payment_terms, customer_notes, internal_notes, ' +
+  'customer_snapshot, vehicle_snapshot, subtotal, tax_total, total, ' +
+  'labor_lump, balance_due, accounting_period_closed, void_reason, ' +
+  'created_at, updated_by, updated_at, version'
+let invoicesReadSource = null // 'invoices_read' | 'invoices', resolved once
+async function ensureInvoicesReadSource() {
+  if (invoicesReadSource) return invoicesReadSource
+  const { error } = await supabase.from('invoices_read').select('id').limit(1)
+  const missing = error && (error.code === 'PGRST205' || error.code === '42P01' ||
+    /Could not find the table|does not exist/i.test(error.message || ''))
+  invoicesReadSource = missing ? 'invoices' : 'invoices_read'
+  return invoicesReadSource
+}
+function invoicesRead() {
+  return supabase.from(invoicesReadSource || 'invoices_read')
+}
+function ticketReadSource(kind) {
+  return kind === 'invoice' ? (invoicesReadSource || 'invoices_read') : 'quotes'
+}
+// Legacy write paths RETURNING safe columns come back without
+// cost_of_goods/due_date keys; merge the masked nulls so the row shape
+// matches a view read.
+function withMaskedInvoiceFields(row) {
+  return row ? { cost_of_goods: null, due_date: null, ...row } : row
+}
+
 function lsRead(key, fallback) {
   try {
     const raw = localStorage.getItem(key)
@@ -137,6 +174,7 @@ function lsWrite(key, value) {
 // --- Supabase ---------------------------------------------------------------
 
 async function sbLoad() {
+  await ensureInvoicesReadSource()
   const [customers, contacts, addresses, vehicles, quotes, invoices, quoteLines, invoiceLines, products, profiles, settings] =
     await Promise.all([
       supabase.from('customers').select('*').order('company', { ascending: true }),
@@ -144,7 +182,7 @@ async function sbLoad() {
       supabase.from('customer_addresses').select('*'),
       supabase.from('vehicles').select('*').order('created_at', { ascending: false }),
       supabase.from('quotes').select('*').order('created_at', { ascending: false }),
-      supabase.from('invoices').select('*').order('created_at', { ascending: false }),
+      invoicesRead().select('*').order('created_at', { ascending: false }),
       supabase.from('quote_lines').select('*').order('sort_order', { ascending: true }),
       supabase.from('invoice_lines').select('*').order('sort_order', { ascending: true }),
       // products has NO cost column by design (cost lives in product_costs)
@@ -173,6 +211,16 @@ async function sbLoad() {
       for (const c of costs || []) costByProduct[c.product_id] = Number(c.cost) || 0
     }
   } catch { /* costs unavailable (e.g. pre-migration RLS) — blank, load continues */ }
+  // Overdue ids for the Invoices header count + filter (batch 5):
+  // Sales rows carry no due_date, so the ids come from the RPC (ids
+  // only, no dates). Pre-migration the RPC is missing and due dates
+  // are still readable — compute locally then.
+  let overdueIds = null
+  try {
+    const { data: ids, error: idsErr } = await supabase.rpc('rpc_overdue_invoice_ids')
+    if (!idsErr && Array.isArray(ids)) overdueIds = ids
+  } catch { /* fall through to local compute */ }
+  if (!overdueIds) overdueIds = overdueInvoiceIds(invoices.data || [])
   return {
     customers: customers.data || [],
     contacts: contacts.data || [],
@@ -180,6 +228,7 @@ async function sbLoad() {
     vehicles: vehicles.data || [],
     quotes: quotes.data || [],
     invoices: invoices.data || [],
+    overdueInvoiceIds: overdueIds,
     quoteLines: quoteLines.data || [],
     invoiceLines: invoiceLines.data || [],
     products: (products.data || []).map((p) => ({ ...p, cost: costByProduct[p.id] ?? 0 })),
@@ -603,15 +652,15 @@ async function sbSaveTicket(kind, ticket, lines, userId) {
     const { data, error } = await supabase
       .from(table)
       .insert({ ...header, number, created_by: userId, ...(kind === 'quote' ? { idempotency_key: ticket.idempotency_key || null } : {}) })
-      .select()
+      .select(kind === 'invoice' ? INVOICE_SAFE_COLUMNS : '*')
       .single()
     if (error) throw error
     await sbSyncLines(kind, data.id, lines)
-    const { data: saved } = await supabase.from(table).select().eq('id', data.id).single()
-    return saved || data
+    const { data: saved } = await supabase.from(ticketReadSource(kind)).select('*').eq('id', data.id).single()
+    return saved || (kind === 'invoice' ? withMaskedInvoiceFields(data) : data)
   }
   // Existing ticket: revision snapshot first (quotes), then version check.
-  const { data: current, error: curErr } = await supabase.from(table).select('*').eq('id', ticket.id).single()
+  const { data: current, error: curErr } = await supabase.from(ticketReadSource(kind)).select('*').eq('id', ticket.id).single()
   if (curErr) throw curErr
   if (current.version !== ticket.version) {
     throw new VersionConflict(
@@ -661,17 +710,17 @@ async function sbSaveTicket(kind, ticket, lines, userId) {
     .update(await upsertAndLink(header))
     .eq('id', ticket.id)
     .eq('version', ticket.version)
-    .select()
+    .select(kind === 'invoice' ? INVOICE_SAFE_COLUMNS : '*')
     .single()
   if (error) throw error
   if (!data) throw new VersionConflict('Save conflict — this record changed since you opened it. Reload and try again.')
-  const { data: saved } = await supabase.from(table).select().eq('id', data.id).single()
-  return saved || data
+  const { data: saved } = await supabase.from(ticketReadSource(kind)).select('*').eq('id', data.id).single()
+  return saved || (kind === 'invoice' ? withMaskedInvoiceFields(data) : data)
 }
 
 async function sbSetTicketStatus(kind, ticket, status, userId, extra = {}) {
   const table = ticketTable(kind)
-  const { data: current, error: curErr } = await supabase.from(table).select('*').eq('id', ticket.id).single()
+  const { data: current, error: curErr } = await supabase.from(ticketReadSource(kind)).select('*').eq('id', ticket.id).single()
   if (curErr) throw curErr
   const patch = { status, ...extra }
   if (kind === 'invoice' && status === 'Paid') patch.balance_due = 0
@@ -698,10 +747,11 @@ async function sbSetTicketStatus(kind, ticket, status, userId, extra = {}) {
   // at, not the just-read row's — a change since the user looked
   // conflicts instead of being silently overwritten.
   const expectedVersion = ticket.version ?? current.version
-  const { data, error } = await supabase.from(table).update(patch).eq('id', ticket.id).eq('version', expectedVersion).select().maybeSingle()
+  const { data, error } = await supabase.from(table).update(patch).eq('id', ticket.id).eq('version', expectedVersion)
+    .select(kind === 'invoice' ? INVOICE_SAFE_COLUMNS : '*').maybeSingle()
   if (error) throw error
   if (!data) throw new VersionConflict('Status change conflict — reload and try again.')
-  return data
+  return kind === 'invoice' ? withMaskedInvoiceFields(data) : data
 }
 
 // Bill an already-Open invoice (Nov 25): the BILLING moment — re-stamp
@@ -714,7 +764,7 @@ async function sbSetTicketStatus(kind, ticket, status, userId, extra = {}) {
 // Follows the sbSetTicketStatus pattern: read the current row, update
 // with a version check (the DB trigger bumps version on save).
 async function sbBillInvoice(invoice, userId) {
-  const { data: current, error: curErr } = await supabase.from('invoices').select('*').eq('id', invoice.id).single()
+  const { data: current, error: curErr } = await invoicesRead().select('*').eq('id', invoice.id).single()
   if (curErr) throw curErr
   if (!['Issued', 'Partially Paid'].includes(current.status)) {
     throw new Error('Only an open invoice can be billed.')
@@ -726,10 +776,10 @@ async function sbBillInvoice(invoice, userId) {
   const expectedVersion = invoice.version ?? current.version
   const { data, error } = await supabase.from('invoices')
     .update(patch)
-    .eq('id', invoice.id).eq('version', expectedVersion).select().maybeSingle()
+    .eq('id', invoice.id).eq('version', expectedVersion).select(INVOICE_SAFE_COLUMNS).maybeSingle()
   if (error) throw error
   if (!data) throw new VersionConflict('Billing conflict — this invoice changed since you opened it. Reload and try again.')
-  return data
+  return withMaskedInvoiceFields(data)
 }
 
 // Local mirror of sbBillInvoice: same dates-only update (plus the
@@ -769,17 +819,17 @@ function localBillInvoice(invoice, userId) {
 // change a Paid / Void / closed-period invoice, so setting cost on one
 // of those fails with the guard's message.
 async function sbSetInvoiceCost(invoiceId, cost, expectedVersion) {
-  const { data: current, error: curErr } = await supabase.from('invoices').select('*').eq('id', invoiceId).single()
+  const { data: current, error: curErr } = await invoicesRead().select('*').eq('id', invoiceId).single()
   if (curErr) throw curErr
   const patch = { cost_of_goods: cost == null ? null : roundCents(Number(cost) || 0) }
   // H-6: predicate on the version the End of Day row was showing, so
   // concurrent cost entries conflict instead of overwriting.
   const { data, error } = await supabase.from('invoices')
     .update(patch)
-    .eq('id', invoiceId).eq('version', expectedVersion ?? current.version).select().maybeSingle()
+    .eq('id', invoiceId).eq('version', expectedVersion ?? current.version).select(INVOICE_SAFE_COLUMNS).maybeSingle()
   if (error) throw error
   if (!data) throw new VersionConflict('Cost change conflict — reload and try again.')
-  return data
+  return withMaskedInvoiceFields(data)
 }
 
 // Local mirror of sbSetInvoiceCost: same single-column update, version
@@ -991,11 +1041,11 @@ async function sbConvertQuoteToInvoice(quote, quoteLines, userId, state) {
   // Idempotent: if this quote was already converted, return the existing
   // invoice instead of creating another one.
   if (quote.converted_invoice_id) {
-    const { data } = await supabase.from('invoices').select().eq('id', quote.converted_invoice_id).single()
+    const { data } = await invoicesRead().select('*').eq('id', quote.converted_invoice_id).single()
     if (data) return data
   }
   const idempotencyKey = `convert:${quote.id}`
-  const { data: existing } = await supabase.from('invoices').select().eq('idempotency_key', idempotencyKey).maybeSingle()
+  const { data: existing } = await invoicesRead().select('*').eq('idempotency_key', idempotencyKey).maybeSingle()
   if (existing) {
     await supabase.from('quotes').update({ converted_invoice_id: existing.id }).eq('id', quote.id)
     return existing
@@ -1049,13 +1099,13 @@ async function sbConvertQuoteToInvoice(quote, quoteLines, userId, state) {
       total: totals.total,
       balance_due: totals.total,
     })
-    .select()
+    .select(INVOICE_SAFE_COLUMNS)
     .single()
   if (error) {
     // Retry / double-click race: the unique idempotency_key may have won
     // in a parallel request — fetch the winner instead of erroring.
     if (String(error.message || '').includes('idempotency_key') || error.code === '23505') {
-      const { data: winner } = await supabase.from('invoices').select().eq('idempotency_key', idempotencyKey).maybeSingle()
+      const { data: winner } = await invoicesRead().select('*').eq('idempotency_key', idempotencyKey).maybeSingle()
       if (winner) {
         await supabase.from('quotes').update({ converted_invoice_id: winner.id }).eq('id', quote.id)
         return winner
@@ -1071,7 +1121,7 @@ async function sbConvertQuoteToInvoice(quote, quoteLines, userId, state) {
     if (lineErr) throw lineErr
   }
   await supabase.from('quotes').update({ converted_invoice_id: invoice.id }).eq('id', quote.id)
-  return invoice
+  return withMaskedInvoiceFields(invoice)
 }
 
 // --- Save a walk-in as a customer -------------------------------------------
@@ -1248,13 +1298,15 @@ const LS_INVOICES = 'po_ops_invoices_v1'
 const LS_PRODUCTS = 'po_ops_products_v1'
 
 function localLoad() {
+  const localInvoices = lsRead(LS_INVOICES, [])
   return {
     customers: lsRead(LS_CUSTOMERS, []),
     contacts: [],
     addresses: [],
     vehicles: lsRead(LS_VEHICLES, []),
     quotes: lsRead(LS_QUOTES, []),
-    invoices: lsRead(LS_INVOICES, []),
+    invoices: localInvoices,
+    overdueInvoiceIds: overdueInvoiceIds(localInvoices),
     quoteLines: lsRead(LS_QUOTES, []).flatMap((q) => (q.lines || []).map((l) => ({ ...l, quote_id: q.id }))),
     invoiceLines: lsRead(LS_INVOICES, []).flatMap((i) => (i.lines || []).map((l) => ({ ...l, invoice_id: i.id }))),
     products: lsRead(LS_PRODUCTS, []),
@@ -1437,6 +1489,7 @@ function localSaveTicket(kind, ticket, lines, userId, options = {}) {
 // customer, record type, status. No costs, margins, or payments are ever
 // returned here — search only reads the same Sales-visible tables.
 export async function globalSearch(query, state, filters = {}) {
+  if (supabaseConfigured) await ensureInvoicesReadSource()
   const q = String(query || '').trim()
   const lower = q.toLowerCase()
   const vin = normalizeVin(q)
@@ -1520,7 +1573,7 @@ export async function globalSearch(query, state, filters = {}) {
     supabase.from('contacts').select('*').or(`name.ilike.${like},email.ilike.${like},phone.ilike.${like}`).limit(20),
     supabase.from('vehicles').select('*').or(`vin_normalized.ilike.${like},fleet_unit.ilike.${like},bed_size.ilike.${like},color.ilike.${like}`).limit(20),
     supabase.from('quotes').select('*').or(`number.ilike.${like},po_number.ilike.${like}`).limit(20),
-    supabase.from('invoices').select('*').or(`number.ilike.${like},po_number.ilike.${like}`).limit(20),
+    invoicesRead().select('*').or(`number.ilike.${like},po_number.ilike.${like}`).limit(20),
     supabase.from('quote_lines').select('*').or(`description.ilike.${like},part_number.ilike.${like}`).limit(20),
     supabase.from('invoice_lines').select('*').or(`description.ilike.${like},part_number.ilike.${like}`).limit(20),
   ])
@@ -1559,7 +1612,7 @@ export async function globalSearch(query, state, filters = {}) {
   // Previous invoice numbers (array column — PostgREST can't ilike an array,
   // so scan the recent invoices client-side).
   if (q) {
-    const { data: recentInv } = await supabase.from('invoices').select('*').order('created_at', { ascending: false }).limit(200)
+    const { data: recentInv } = await invoicesRead().select('*').order('created_at', { ascending: false }).limit(200)
     for (const t of recentInv || []) {
       if ((t.previous_numbers || []).some((n) => String(n).toLowerCase().includes(lower))) pushTicket('invoice', t, 'Previous invoice number')
       if (vinMatches(t.vehicle_snapshot?.vin)) pushTicket('invoice', t, 'VIN')
@@ -1580,14 +1633,14 @@ export async function globalSearch(query, state, filters = {}) {
     for (const t of data || []) pushTicket('quote', t, 'Line item')
   }
   if (lineParentIds.invoice.size) {
-    const { data } = await supabase.from('invoices').select('*').in('id', [...lineParentIds.invoice])
+    const { data } = await invoicesRead().select('*').in('id', [...lineParentIds.invoice])
     for (const t of data || []) pushTicket('invoice', t, 'Line item')
   }
   // Vehicle matches -> tickets for those vehicles.
   if (vehicleIds.size) {
     const { data: qByVeh } = await supabase.from('quotes').select('*').in('vehicle_id', [...vehicleIds])
     for (const t of qByVeh || []) pushTicket('quote', t, 'VIN')
-    const { data: iByVeh } = await supabase.from('invoices').select('*').in('vehicle_id', [...vehicleIds])
+    const { data: iByVeh } = await invoicesRead().select('*').in('vehicle_id', [...vehicleIds])
     for (const t of iByVeh || []) pushTicket('invoice', t, 'VIN')
   }
   // Contact matches -> their customer's tickets.
@@ -1595,7 +1648,7 @@ export async function globalSearch(query, state, filters = {}) {
   if (contactCustomerIds.size) {
     const { data: qByCust } = await supabase.from('quotes').select('*').in('customer_id', [...contactCustomerIds]).limit(20)
     for (const t of qByCust || []) pushTicket('quote', t, 'Contact')
-    const { data: iByCust } = await supabase.from('invoices').select('*').in('customer_id', [...contactCustomerIds]).limit(20)
+    const { data: iByCust } = await invoicesRead().select('*').in('customer_id', [...contactCustomerIds]).limit(20)
     for (const t of iByCust || []) pushTicket('invoice', t, 'Contact')
   }
   // Customer-name matches -> that customer's tickets and vehicles. This
@@ -1605,7 +1658,7 @@ export async function globalSearch(query, state, filters = {}) {
   if (matchedCustomerIds.length) {
     const { data: qByCust } = await supabase.from('quotes').select('*').in('customer_id', matchedCustomerIds).limit(20)
     for (const t of qByCust || []) pushTicket('quote', t, 'Customer')
-    const { data: iByCust } = await supabase.from('invoices').select('*').in('customer_id', matchedCustomerIds).limit(20)
+    const { data: iByCust } = await invoicesRead().select('*').in('customer_id', matchedCustomerIds).limit(20)
     for (const t of iByCust || []) pushTicket('invoice', t, 'Customer')
     const { data: vByCust } = await supabase.from('vehicles').select('*').in('customer_id', matchedCustomerIds).limit(20)
     const seenVeh = new Set(vehicleRows.map((v) => v.id))
@@ -1620,7 +1673,7 @@ export async function globalSearch(query, state, filters = {}) {
       try {
         const { data: qBySp } = await supabase.from('quotes').select('*').contains('salesperson_ids', [spId])
         for (const t of qBySp || []) pushTicket('quote', t, 'Salesperson')
-        const { data: iBySp } = await supabase.from('invoices').select('*').contains('salesperson_ids', [spId])
+        const { data: iBySp } = await invoicesRead().select('*').contains('salesperson_ids', [spId])
         for (const t of iBySp || []) pushTicket('invoice', t, 'Salesperson')
       } catch { /* pre-migration: no salesperson_ids column yet */ }
     }
@@ -2062,10 +2115,10 @@ async function sbRecomputeInvoiceBalance(invoiceId) {
       .update({ balance_due: derived.balanceDue, status: derived.status })
       .eq('id', invoiceId)
       .eq('version', inv.version)
-      .select()
+      .select(INVOICE_SAFE_COLUMNS)
       .maybeSingle()
     if (updErr) throw updErr
-    if (updated) return updated
+    if (updated) return withMaskedInvoiceFields(updated)
   }
   throw new VersionConflict('This invoice kept changing while the balance was updating — reload and check the balance.')
 }
@@ -3376,7 +3429,7 @@ async function sbImportOpenInvoicesLegacy(rows, userId) {
           balance_due: balance,
           created_by: userId || null,
         })
-        .select()
+        .select(INVOICE_SAFE_COLUMNS)
         .single()
       if (invErr) throw invErr
       invoiceId = invoice.id
@@ -4272,8 +4325,7 @@ export const store = {
     if (clash?.length) throw new Error(`${target} is already used by another invoice.`)
     const { error } = await supabase.rpc('admin_renumber_invoice', { p_invoice_id: id, p_new_number: target })
     if (error) throw error
-    const { data: updated, error: updErr } = await supabase
-      .from('invoices').select('*').eq('id', id).single()
+    const { data: updated, error: updErr } = await invoicesRead().select('*').eq('id', id).single()
     if (updErr || !updated) throw updErr || new Error('Renumber succeeded but the invoice could not be reloaded.')
     return updated
   },
