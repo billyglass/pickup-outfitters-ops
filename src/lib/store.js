@@ -942,7 +942,7 @@ function localBillInvoice(invoice, userId) {
   const rows = lsRead(LS_INVOICES, [])
   const idx = rows.findIndex((r) => r.id === invoice.id)
   if (idx < 0) throw new Error('Ticket not found.')
-  if (!['Issued', 'Partially Paid'].includes(rows[idx].status)) {
+  if (!['Draft', 'Issued', 'Partially Paid'].includes(rows[idx].status)) {
     throw new Error('Only an open invoice can be billed.')
   }
   if (isWalkInTicket(rows[idx])) throw new Error('A walk-in invoice is COD — there is nothing to bill on terms.')
@@ -954,7 +954,7 @@ function localBillInvoice(invoice, userId) {
     ...rows[idx],
     issue_date: dates.issue_date,
     due_date: dates.due_date,
-    ...(rows[idx].status === 'Issued' ? { status: 'Billed' } : {}),
+    ...(['Draft', 'Issued'].includes(rows[idx].status) ? { status: 'Billed' } : {}),
     version: (rows[idx].version || 1) + 1,
     updated_at: new Date().toISOString(),
   }
@@ -1256,10 +1256,14 @@ async function sbConvertQuoteToInvoice(callerQuote, quoteLines, userId, state) {
         ? (quote.salesperson_ids || []).filter(Boolean)
         : (userId ? [userId] : []),
       created_by: userId,
-      status: 'Draft',
+      // H-16 (Bill, Dec 21): plain Convert makes an OPEN invoice
+      // ('Issued'), not a Draft — a won job is tracked in receivables
+      // right away. Derived like new-invoice creation, so a $0 quote
+      // converts to Paid (nothing owed) instead of sitting Open.
+      status: deriveInvoiceBalance(totals.total, 0, 'Issued', false).status,
       issue_date: null, // A converted invoice is a NEW invoice (Nov 25) —
       // no billing date until it is billed by an explicit Complete & bill.
-      due_date: null, // Draft — no due date until it is billed (Nov 23)
+      due_date: null, // No due date until it is billed (Nov 23)
       po_number: quote.po_number || null,
       payment_terms: quote.payment_terms || 'COD',
       customer_notes: quote.customer_notes || null,
@@ -3848,7 +3852,7 @@ function localConvertQuoteToInvoice(callerQuote, quoteLines, userId, state, opti
   quoteLines = stored.lines || []
   if (quote.converted_invoice_id) {
     const existing = lsRead(LS_INVOICES, []).find((i) => i.id === quote.converted_invoice_id) || null
-    if (existing && options.bill && ['Issued', 'Partially Paid'].includes(existing.status)) return localBillInvoice(existing)
+    if (existing && options.bill && ['Draft', 'Issued', 'Partially Paid'].includes(existing.status)) return localBillInvoice(existing)
     return existing
   }
   if (callerQuote.version != null && quote.version !== callerQuote.version) {
@@ -3881,10 +3885,15 @@ function localConvertQuoteToInvoice(callerQuote, quoteLines, userId, state, opti
     salesperson_ids: (quote.salesperson_ids || []).filter(Boolean).length
       ? (quote.salesperson_ids || []).filter(Boolean)
       : (userId ? [userId] : []),
-    created_by: userId, status: options.bill ? 'Billed' : 'Draft',
+    created_by: userId,
+    // H-16 (Bill, Dec 21): plain Convert makes an OPEN invoice
+    // ('Issued'), not a Draft. Derived like new-invoice creation, so a
+    // $0 quote converts to Paid; Complete & bill derives Billed (Paid
+    // at $0, no billing date — nothing was ever owed).
+    status: deriveInvoiceBalance(totals.total, 0, options.bill ? 'Billed' : 'Issued', !!options.bill).status,
     // A converted invoice is a NEW invoice (Nov 25) — no billing date
     // until Complete & bill, which (batch 3) bills in the same step.
-    ...(options.bill
+    ...(options.bill && totals.total > 0
     ? invoiceBillingDates(quote.payment_terms || 'COD')
     : { issue_date: null, due_date: null }),
     po_number: quote.po_number || null, payment_terms: quote.payment_terms || 'COD',

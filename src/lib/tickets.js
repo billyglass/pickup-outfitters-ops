@@ -250,6 +250,13 @@ export function invoiceDatesOnSave({ isNew, currentStatus, currentIssueDate, cur
   if (currentStatus === 'Draft' && ['Issued', 'Billed', 'Partially Paid', 'Paid'].includes(newStatus)) {
     return { issue_date: today, due_date: dueFor(today, newTerms) }
   }
+  // H-16: a converted invoice is Open (Issued) with no billing date;
+  // billing it (Complete & bill) is the billing moment and stamps the
+  // dates, same as issuing a Draft. Narrow on purpose: Issued ->
+  // Partially Paid (a deposit) does NOT start the terms clock.
+  if (currentStatus === 'Issued' && newStatus === 'Billed' && !currentIssueDate) {
+    return { issue_date: today, due_date: dueFor(today, newTerms) }
+  }
   if (newStatus === 'Draft') {
     return { issue_date: currentIssueDate || null, due_date: null }
   }

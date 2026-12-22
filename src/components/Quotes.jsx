@@ -123,7 +123,7 @@ export default function Quotes({ data, user, profile, isAdmin, settings, onReloa
       return
     }
     if (q.status !== 'Open') return
-    if (!window.confirm(`Convert quote ${q.number} to an invoice? A new invoice number (INV-…) will be assigned from the invoice sequence. This cannot create a duplicate — if it was already converted, the existing invoice is shown instead.${opts.fromForm ? ' Save your changes first — unsaved edits on this form won\'t be included.' : ''}`)) return
+    if (!window.confirm(`Convert quote ${q.number} to an open invoice? A new invoice number (INV-…) will be assigned from the invoice sequence. This cannot create a duplicate — if it was already converted, the existing invoice is shown instead.${opts.fromForm ? ' Save your changes first — unsaved edits on this form won\'t be included.' : ''}`)) return
     setBusy(`convert-${q.id}`)
     setConvertMsg('')
     setConvertedInvoice(null)
@@ -133,7 +133,7 @@ export default function Quotes({ data, user, profile, isAdmin, settings, onReloa
       })
       clearActionKey(actionKeyRef)
       setConvertedInvoice({ id: invoice.id, number: invoice.number })
-      setConvertMsg(`Converted to invoice ${invoice.number}. The quote is won and leaves this list.`)
+      setConvertMsg(`Converted to open invoice ${invoice.number}. The quote is won and leaves this list.`)
       // Converting from the open form: close it so the list shows, with the
       // success message and the Open invoice button.
       if (opts.fromForm) setEditing(undefined)
@@ -164,8 +164,8 @@ export default function Quotes({ data, user, profile, isAdmin, settings, onReloa
     try {
       // One transaction (batch 3): convert + bill together. The
       // convertedOnly branch only fires on the pre-migration legacy
-      // path, where the invoice exists as a Draft — say so plainly and
-      // do NOT claim the job was billed.
+      // path, where the invoice exists as Open (H-16) but unbilled —
+      // say so plainly and do NOT claim the job was billed.
       let issued
       try {
         issued = await store.convertQuoteToInvoice(q, linesOf(q.id), user?.id, data, {
@@ -177,7 +177,7 @@ export default function Quotes({ data, user, profile, isAdmin, settings, onReloa
         if (!issueErr.convertedOnly) throw issueErr
         const invoice = issueErr.invoice
         setConvertedInvoice({ id: invoice.id, number: invoice.number })
-        setConvertMsg(`Converted to invoice ${invoice.number}, but issuing it failed: ${issueErr.message || 'Issue failed.'} The invoice is a Draft — issue it from the Invoices list.`)
+        setConvertMsg(`Converted to invoice ${invoice.number}, but billing it failed: ${issueErr.message || 'Billing failed.'} The invoice is open — bill it from the Invoices list.`)
         if (opts.fromForm) setEditing(undefined)
         await onReload()
         return
