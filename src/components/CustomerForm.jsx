@@ -148,7 +148,7 @@ export default function CustomerForm({ initial, contacts: initialContacts, addre
       </label>
       {customer.tax_exempt && (
         <div>
-          <label htmlFor="cf-taxdoc">Tax-exempt documentation (note — file upload comes in Phase 6)</label>
+          <label htmlFor="cf-taxdoc">Tax-exempt documentation (note)</label>
           <input id="cf-taxdoc" value={customer.tax_exempt_doc_note || ''} onChange={(e) => markDirty({ tax_exempt_doc_note: e.target.value })} placeholder="e.g. Exemption certificate on file, dated…" />
         </div>
       )}

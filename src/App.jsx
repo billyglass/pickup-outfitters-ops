@@ -42,15 +42,15 @@ const TABS = [
   { id: 'quotes', label: 'Quotes' },
   { id: 'invoices', label: 'Invoices' },
   { id: 'products', label: 'Products & services' },
-  { id: 'ar', label: 'Receivables', phase: 'Phase 3', admin: true },
+  { id: 'ar', label: 'Receivables', admin: true },
   { id: 'payments', label: 'Payments', admin: true },
   // End of day (Nov 25): NO admin flag on purpose — whoever is closing
   // that day fills it out, and the day's rows (including per-row profit)
   // are visible to them. Only the totals strip, the cash line, and the
   // sold square's money are Admin-only, gated inside the component.
   { id: 'endofday', label: 'End of day' },
-  { id: 'ap', label: 'Payables', phase: 'Phase 3', admin: true },
-  { id: 'reports', label: 'Reports', phase: 'Phase 4', admin: true },
+  { id: 'ap', label: 'Payables', admin: true },
+  { id: 'reports', label: 'Reports', admin: true },
   { id: 'import', label: 'Import', admin: true },
   { id: 'settings', label: 'Settings', admin: true },
 ]
@@ -582,7 +582,7 @@ export default function App() {
         <nav>
           {TABS.filter((t) => !t.admin || isAdmin).map((t) => (
             <button key={t.id} className={tab === t.id ? 'active' : ''} onClick={() => { setTab(t.id); setEditingCustomer(undefined); setEditingVehicle(undefined); setReturnTab(null) }}>
-              {t.label}{t.phase ? ` (${t.phase})` : ''}
+              {t.label}
               {t.id === 'dashboard' && hasNewChat && <span className="chat-dot" title="New shop chat message" />}
             </button>
           ))}
