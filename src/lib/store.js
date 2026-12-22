@@ -1,11 +1,13 @@
 import { supabase, supabaseConfigured } from './supabase.js'
-import { normalizeVin, normalizePhone } from './csv.js'
-import { computeTotals, cleanLinePayload, lineTotal, roundCents, invoiceDatesOnSave, invoiceBillingDates, todayStr, resolveVehicleUpsert, vehicleSnapshotFromFields, ticketCustomerName, isWalkInTicket, customerSnapshot, customerTypeOf, findCustomerByPhoneOrEmail, deriveInvoiceBalance, overdueInvoiceIds, isMeaningfulLine, meaningfulLines, normalizedQuantity, ticketDateStr } from './tickets.js'
+import { normalizeVin } from './csv.js'
+import { computeTotals, cleanLinePayload, lineTotal, roundCents, invoiceDatesOnSave, invoiceBillingDates, todayStr, resolveVehicleUpsert, vehicleSnapshotFromFields, isWalkInTicket, customerSnapshot, customerTypeOf, findCustomerByPhoneOrEmail, deriveInvoiceBalance, overdueInvoiceIds, isMeaningfulLine, meaningfulLines, normalizedQuantity } from './tickets.js'
 import { titleCaseName } from './names.js'
-import { formatPhone, phoneMatches } from './phones.js'
+import { formatPhone } from './phones.js'
 import { unclosedAddedDays } from './endOfDay.js'
 import { deriveBillBalance } from './ap.js'
 import { creditAvailable, creditApplySplit, validatePaymentTarget, paidSoFarOrThrow, ALLOCATABLE_STATUSES } from './arExtras.js'
+import { fetchAllPages } from './pagination.js'
+import { searchState } from './search.js'
 
 // Data layer. Two backends behind one API (same pattern as the tracker):
 //   - Supabase (when env vars are set): shared Postgres, RLS enforced.
@@ -159,6 +161,17 @@ function withMaskedInvoiceFields(row) {
   return row ? { cost_of_goods: null, due_date: null, ...row } : row
 }
 
+// Paginated bulk read (bug hunt H-27): PostgREST silently caps every
+// response at 1,000 rows, so every load that can grow past that pages
+// with .range() until a short page returns. buildQuery must return a
+// FRESH query builder each call (builders are single-use) with a
+// stable total order — a unique tiebreaker (id) wherever the sort key
+// can tie. Throws on the first page error: a partial load must never
+// look complete.
+function sbFetchAll(buildQuery) {
+  return fetchAllPages((from, to) => buildQuery().range(from, to))
+}
+
 function lsRead(key, fallback) {
   try {
     const raw = localStorage.getItem(key)
@@ -175,41 +188,42 @@ function lsWrite(key, value) {
 
 async function sbLoad() {
   await ensureInvoicesReadSource()
+  // Every table pages past PostgREST's silent 1,000-row cap (H-27),
+  // each with a unique id tiebreaker so pages can't skip/duplicate
+  // rows when the display sort ties (line sort_order repeats on every
+  // ticket; created_at ties on imports). Tables load in parallel;
+  // pages within a table are sequential (the next range depends on
+  // the previous page being full).
   const [customers, contacts, addresses, vehicles, quotes, invoices, quoteLines, invoiceLines, products, profiles, settings] =
     await Promise.all([
-      supabase.from('customers').select('*').order('company', { ascending: true }),
-      supabase.from('contacts').select('*'),
-      supabase.from('customer_addresses').select('*'),
-      supabase.from('vehicles').select('*').order('created_at', { ascending: false }),
-      supabase.from('quotes').select('*').order('created_at', { ascending: false }),
-      invoicesRead().select('*').order('created_at', { ascending: false }),
-      supabase.from('quote_lines').select('*').order('sort_order', { ascending: true }),
-      supabase.from('invoice_lines').select('*').order('sort_order', { ascending: true }),
+      sbFetchAll(() => supabase.from('customers').select('*').order('company', { ascending: true }).order('id', { ascending: true })),
+      sbFetchAll(() => supabase.from('contacts').select('*').order('id', { ascending: true })),
+      sbFetchAll(() => supabase.from('customer_addresses').select('*').order('id', { ascending: true })),
+      sbFetchAll(() => supabase.from('vehicles').select('*').order('created_at', { ascending: false }).order('id', { ascending: true })),
+      sbFetchAll(() => supabase.from('quotes').select('*').order('created_at', { ascending: false }).order('id', { ascending: true })),
+      sbFetchAll(() => invoicesRead().select('*').order('created_at', { ascending: false }).order('id', { ascending: true })),
+      sbFetchAll(() => supabase.from('quote_lines').select('*').order('sort_order', { ascending: true }).order('id', { ascending: true })),
+      sbFetchAll(() => supabase.from('invoice_lines').select('*').order('sort_order', { ascending: true }).order('id', { ascending: true })),
       // products has NO cost column by design (cost lives in product_costs)
       // — but since Nov 19 (migration 017) product_costs is readable by
       // every active user, so cost is merged onto each product below and
       // Sales see it too. That merge is best-effort: pre-migration, Sales
       // cannot read product_costs (still Admin-only RLS), so costs just
       // show blank instead of breaking the whole load.
-      supabase.from('products').select('*').order('name', { ascending: true }),
+      sbFetchAll(() => supabase.from('products').select('*').order('name', { ascending: true }).order('id', { ascending: true })),
       // profiles is select('*') on purpose: the chat_seen_at column
       // arrives with migration 023, and an explicit column list would
       // make the whole load fail pre-migration (unknown column). With
       // '*', pre-migration rows simply lack chat_seen_at and the dot
       // just shows until the migration runs. profiles has no sensitive
       // columns, so '*' is safe here.
-      supabase.from('profiles').select('*'),
+      sbFetchAll(() => supabase.from('profiles').select('*').order('id', { ascending: true })),
       supabase.rpc('public_settings'),
     ])
-  for (const r of [customers, contacts, addresses, vehicles, quotes, invoices, quoteLines, invoiceLines, products, profiles]) {
-    if (r.error) throw r.error
-  }
   let costByProduct = {}
   try {
-    const { data: costs, error: costsErr } = await supabase.from('product_costs').select('*')
-    if (!costsErr) {
-      for (const c of costs || []) costByProduct[c.product_id] = Number(c.cost) || 0
-    }
+    const costs = await sbFetchAll(() => supabase.from('product_costs').select('*').order('product_id', { ascending: true }))
+    for (const c of costs) costByProduct[c.product_id] = Number(c.cost) || 0
   } catch { /* costs unavailable (e.g. pre-migration RLS) — blank, load continues */ }
   // Overdue ids for the Invoices header count + filter (batch 5):
   // Sales rows carry no due_date, so the ids come from the RPC (ids
@@ -220,19 +234,19 @@ async function sbLoad() {
     const { data: ids, error: idsErr } = await supabase.rpc('rpc_overdue_invoice_ids')
     if (!idsErr && Array.isArray(ids)) overdueIds = ids
   } catch { /* fall through to local compute */ }
-  if (!overdueIds) overdueIds = overdueInvoiceIds(invoices.data || [])
+  if (!overdueIds) overdueIds = overdueInvoiceIds(invoices)
   return {
-    customers: customers.data || [],
-    contacts: contacts.data || [],
-    addresses: addresses.data || [],
-    vehicles: vehicles.data || [],
-    quotes: quotes.data || [],
-    invoices: invoices.data || [],
+    customers,
+    contacts,
+    addresses,
+    vehicles,
+    quotes,
+    invoices,
     overdueInvoiceIds: overdueIds,
-    quoteLines: quoteLines.data || [],
-    invoiceLines: invoiceLines.data || [],
-    products: (products.data || []).map((p) => ({ ...p, cost: costByProduct[p.id] ?? 0 })),
-    profiles: profiles.data || [],
+    quoteLines,
+    invoiceLines,
+    products: products.map((p) => ({ ...p, cost: costByProduct[p.id] ?? 0 })),
+    profiles,
     settings: settings.data?.[0] || null,
   }
 }
@@ -485,11 +499,11 @@ async function sbUpsertVehicleFromTicket(customerId, snapshot) {
   // customerId may be null for a walk-in ticket — the vehicle is still
   // created, with customer_id null (migration 003). No VIN => no record.
   if (!vin) return null
-  const { data: rows, error } = await supabase
+  const rows = await sbFetchAll(() => supabase
     .from('vehicles')
     .select('*')
     .eq('vin_normalized', vin)
-  if (error) throw error
+    .order('id', { ascending: true }))
   const fields = {
     vin,
     year: snapshot.year ?? '',
@@ -565,10 +579,11 @@ async function sbSaveTicket(kind, ticket, lines, userId) {
   if (kind === 'invoice' && ticket.id) {
     let result
     try {
-      result = await supabase
+      result = { data: await sbFetchAll(() => supabase
         .from('invoice_payments')
         .select('amount')
         .eq('invoice_id', ticket.id)
+        .order('id', { ascending: true })) }
     } catch {
       throw new Error("Couldn't verify payments on this invoice — nothing was saved. Try again in a moment.")
     }
@@ -670,7 +685,7 @@ async function sbSaveTicket(kind, ticket, lines, userId) {
   if (kind === 'quote') {
     const { data: revs } = await supabase.from('quote_revisions').select('revision_no').eq('quote_id', ticket.id).order('revision_no', { ascending: false }).limit(1)
     const nextRev = (revs?.[0]?.revision_no || 0) + 1
-    const { data: curLines } = await supabase.from('quote_lines').select('*').eq('quote_id', ticket.id)
+    const curLines = await sbFetchAll(() => supabase.from('quote_lines').select('*').eq('quote_id', ticket.id).order('sort_order', { ascending: true }).order('id', { ascending: true })).catch(() => [])
     await supabase.from('quote_revisions').insert({
       quote_id: ticket.id,
       revision_no: nextRev,
@@ -729,10 +744,10 @@ async function sbSetTicketStatus(kind, ticket, status, userId, extra = {}) {
   // H-15: issuing a Draft derives Partially Paid / Paid from payments
   // already on it, exactly like the form save does.
   if (kind === 'invoice' && (status === 'Void' || status === 'Billed')) {
-    const { data: pays, error: payErr } = await supabase
+    const pays = await sbFetchAll(() => supabase
       .from('invoice_payments').select('amount').eq('invoice_id', ticket.id)
-    if (payErr) throw payErr
-    const paid = roundCents((pays || []).reduce((sum, p) => sum + (Number(p.amount) || 0), 0))
+      .order('id', { ascending: true }))
+    const paid = roundCents(pays.reduce((sum, p) => sum + (Number(p.amount) || 0), 0))
     if (status === 'Void' && paid > 0) {
       throw new Error(`This invoice has $${paid.toFixed(2)} in payments — void it from the Invoices list so the paid amount moves to customer credit instead of being stranded.`)
     }
@@ -893,10 +908,10 @@ function notReadyError(message = EOD_NOT_READY) {
 
 async function sbListEndOfDayAdded(day) {
   try {
-    const { data, error } = await supabase.from('end_of_day_added')
-      .select('invoice_id').eq('day', day).order('created_at', { ascending: true })
-    if (error) throw error
-    return (data || []).map((r) => r.invoice_id)
+    const data = await sbFetchAll(() => supabase.from('end_of_day_added')
+      .select('invoice_id').eq('day', day)
+      .order('created_at', { ascending: true }).order('invoice_id', { ascending: true }))
+    return data.map((r) => r.invoice_id)
   } catch (err) {
     if (isNotReadyError(err)) return []
     throw err
@@ -945,10 +960,10 @@ async function sbGetEndOfDayClose(day) {
 
 async function sbListEndOfDayCloses() {
   try {
-    const { data, error } = await supabase.from('end_of_day_closes')
-      .select('day, closed_by, closed_at').order('day', { ascending: false }).limit(200)
-    if (error) throw error
-    return data || []
+    // All closes, paginated (H-27) — the old .limit(200) silently
+    // dropped day-close history older than 200 closed days.
+    return await sbFetchAll(() => supabase.from('end_of_day_closes')
+      .select('day, closed_by, closed_at').order('day', { ascending: false }))
   } catch (err) {
     if (isNotReadyError(err)) return []
     throw err
@@ -1064,10 +1079,9 @@ async function sbConvertQuoteToInvoice(callerQuote, quoteLines, userId, state) {
   const { data: fresh, error: freshErr } = await supabase.from('quotes').select('*').eq('id', quote.id).single()
   if (freshErr) throw freshErr
   quote = fresh
-  const { data: freshLines, error: linesErr } = await supabase
-    .from('quote_lines').select('*').eq('quote_id', quote.id).order('sort_order', { ascending: true })
-  if (linesErr) throw linesErr
-  quoteLines = freshLines || []
+  quoteLines = await sbFetchAll(() => supabase
+    .from('quote_lines').select('*').eq('quote_id', quote.id)
+    .order('sort_order', { ascending: true }).order('id', { ascending: true }))
   // Idempotent: if this quote was already converted, return the existing
   // invoice instead of creating another one.
   if (quote.converted_invoice_id) {
@@ -1185,14 +1199,14 @@ async function sbSaveWalkInAsCustomer(kind, ticket, customerType, userId) {
   const phone = (snap.phone || '').trim()
   const email = (snap.email || '').trim()
   const type = customerType === 'Fleet' ? 'Fleet' : 'Retail'
-  const [customersRes, contactsRes] = await Promise.all([
-    supabase.from('customers').select('id, company, customer_type, payment_terms, tax_exempt'),
-    supabase.from('contacts').select('id, customer_id, name, phone, email'),
+  const [customers, contacts] = await Promise.all([
+    sbFetchAll(() => supabase.from('customers')
+      .select('id, company, customer_type, payment_terms, tax_exempt')
+      .order('id', { ascending: true })),
+    sbFetchAll(() => supabase.from('contacts')
+      .select('id, customer_id, name, phone, email')
+      .order('id', { ascending: true })),
   ])
-  if (customersRes.error) throw customersRes.error
-  if (contactsRes.error) throw contactsRes.error
-  const customers = customersRes.data || []
-  const contacts = contactsRes.data || []
   let customer = findCustomerByPhoneOrEmail(customers, contacts, phone, email)
   let linkedExisting = false
   if (customer) {
@@ -1519,229 +1533,16 @@ function localSaveTicket(kind, ticket, lines, userId, options = {}) {
 }
 
 // --- Deep global search ----------------------------------------------------
-// Searches INSIDE quotes and invoices, not just their titles:
-//  - VIN full / last 6 / last 8 — via the vehicles table AND via the
-//    vehicle_snapshot stored on each ticket (so a ticket still matches
-//    after the vehicle record is edited or deleted).
-//  - Part number and description text in quote_lines / invoice_lines.
-//  - Customer/company, contact, phone, email.
-//  - Quote number, invoice number, previous_numbers, PO number, fleet/unit.
-// Returns unified ticket previews: { type, ticket, customer, vin, match }.
-// Filters (applied client-side on the matched set): date range, salesperson,
-// customer, record type, status. No costs, margins, or payments are ever
-// returned here — search only reads the same Sales-visible tables.
+// Runs in memory over the loaded state (src/lib/search.js) — since
+// H-27 the load is complete, so search covers every ticket of every
+// age (previous numbers, walk-ins, snapshot VINs included) with no
+// .limit(20) truncation, no .or() syntax for a comma to break, and
+// no swallowed query errors (H-17/H-25/H-26). Kept async for the
+// existing callers.
 export async function globalSearch(query, state, filters = {}) {
-  if (supabaseConfigured) await ensureInvoicesReadSource()
-  const q = String(query || '').trim()
-  const lower = q.toLowerCase()
-  const vin = normalizeVin(q)
-  const vinTail6 = vin.length >= 6 ? vin.slice(-6) : ''
-  const vinTail8 = vin.length >= 8 ? vin.slice(-8) : ''
-  const vinMatches = (candidate) => {
-    const n = normalizeVin(candidate)
-    if (!n || !vin) return false
-    return n.includes(vin) || (vinTail6 && n.endsWith(vinTail6)) || (vinTail8 && n.endsWith(vinTail8))
-  }
-  // Walk-in tickets have no customer record — their name lives in the
-  // snapshot, so the display name comes from the ticket itself.
-  const customerName = (t) => ticketCustomerName(t, state.customers)
-  const vehicleFor = (id) => state.vehicles.find((v) => v.id === id) || null
-  const ticketVin = (t) => t.vehicle_snapshot?.vin || vehicleFor(t.vehicle_id)?.vin || ''
-  const salespersonNames = (t) => (t.salesperson_ids || [])
-    .map((id) => state.profiles?.find((p) => p.id === id)?.name || '')
-    .filter(Boolean).join(', ')
-  // Profiles whose name matches the query — searching a salesperson's
-  // name finds their tickets (any of a ticket's salespeople counts).
-  const matchedSalespersonIds = lower
-    ? new Set((state.profiles || []).filter((p) => String(p.name || '').toLowerCase().includes(lower)).map((p) => p.id))
-    : new Set()
-  const isSalespersonMatch = (t) => (t.salesperson_ids || []).some((id) => matchedSalespersonIds.has(id))
-  // Does the query match a walk-in ticket's snapshot name / phone?
-  const walkInMatches = (t) => {
-    if (!isWalkInTicket(t) || !lower) return false
-    const s = t.customer_snapshot || {}
-    // The phone compares on digits, so typing 3148920032 finds a stored
-    // (314) 892-0032; names and email compare as plain text.
-    if (phoneMatches(q, s.phone)) return true
-    return [s.contact_name, s.company, s.email]
-      .some((f) => String(f || '').toLowerCase().includes(lower))
-  }
-
-  // Local mode: everything is already in state — filter it the same way.
-  if (!supabaseConfigured) {
-    const customers = state.customers.filter((c) =>
-      c.company.toLowerCase().includes(lower) &&
-      (!filters.customerType || customerTypeOf(c) === filters.customerType)
-    )
-    // A customer-name match must also pull that customer's tickets and
-    // vehicles — otherwise searching a customer shows the customer but
-    // none of their quotes, invoices, or vehicles.
-    const matchedCustomerIds = new Set(customers.map((c) => c.id))
-    const vehicles = state.vehicles.filter((v) =>
-      vinMatches(v.vin) ||
-      String(v.fleet_unit || '').toLowerCase().includes(lower) ||
-      String(v.bed_size || '').toLowerCase().includes(lower) ||
-      String(v.color || '').toLowerCase().includes(lower) ||
-      matchedCustomerIds.has(v.customer_id)
-    )
-    const tickets = []
-    const pushTicket = (type, t, match) => tickets.push({ type, ticket: t, customer: customerName(t), vin: ticketVin(t), salesperson: salespersonNames(t), match })
-    for (const t of state.quotes) {
-      const lines = (t.lines || []).filter((l) => String(l.description || '').toLowerCase().includes(lower) || String(l.part_number || '').toLowerCase().includes(lower))
-      if (vinMatches(ticketVin(t))) pushTicket('quote', t, 'VIN')
-      else if (t.customer_id && matchedCustomerIds.has(t.customer_id)) pushTicket('quote', t, 'Customer')
-      else if (isSalespersonMatch(t)) pushTicket('quote', t, 'Salesperson')
-      else if (walkInMatches(t)) pushTicket('quote', t, 'Walk-in name / phone')
-      else if (lines.length) pushTicket('quote', t, `Line item: ${lines[0].description}`)
-      else if (String(t.number || '').toLowerCase().includes(lower) || String(t.po_number || '').toLowerCase().includes(lower)) pushTicket('quote', t, 'Number / PO')
-    }
-    for (const t of state.invoices) {
-      const lines = (t.lines || []).filter((l) => String(l.description || '').toLowerCase().includes(lower) || String(l.part_number || '').toLowerCase().includes(lower))
-      if (vinMatches(ticketVin(t))) pushTicket('invoice', t, 'VIN')
-      else if (t.customer_id && matchedCustomerIds.has(t.customer_id)) pushTicket('invoice', t, 'Customer')
-      else if (isSalespersonMatch(t)) pushTicket('invoice', t, 'Salesperson')
-      else if (walkInMatches(t)) pushTicket('invoice', t, 'Walk-in name / phone')
-      else if (lines.length) pushTicket('invoice', t, `Line item: ${lines[0].description}`)
-      else if (String(t.number || '').toLowerCase().includes(lower) || String(t.po_number || '').toLowerCase().includes(lower) || (t.previous_numbers || []).some((n) => String(n).toLowerCase().includes(lower))) pushTicket('invoice', t, 'Number / PO')
-    }
-    return { customers, vehicles, tickets: applyTicketFilters(tickets, filters), contacts: [] }
-  }
-
-  const like = `%${q}%`
-  const customersQuery = supabase.from('customers').select('*').ilike('company', like)
-  if (filters.customerType) customersQuery.eq('customer_type', filters.customerType)
-  const [customers, contacts, vehicles, quotes, invoices, qLines, iLines] = await Promise.all([
-    customersQuery.limit(20),
-    supabase.from('contacts').select('*').or(`name.ilike.${like},email.ilike.${like},phone.ilike.${like}`).limit(20),
-    supabase.from('vehicles').select('*').or(`vin_normalized.ilike.${like},fleet_unit.ilike.${like},bed_size.ilike.${like},color.ilike.${like}`).limit(20),
-    supabase.from('quotes').select('*').or(`number.ilike.${like},po_number.ilike.${like}`).limit(20),
-    invoicesRead().select('*').or(`number.ilike.${like},po_number.ilike.${like}`).limit(20),
-    supabase.from('quote_lines').select('*').or(`description.ilike.${like},part_number.ilike.${like}`).limit(20),
-    supabase.from('invoice_lines').select('*').or(`description.ilike.${like},part_number.ilike.${like}`).limit(20),
-  ])
-  // Digits search: a stored phone is formatted — (314) 892-0032 — so an
-  // ilike for 3148920032 never matches it. When the query holds at least
-  // an area code's worth of digits, pull contacts by area code and keep
-  // the ones whose digits contain the typed digits.
-  let allContacts = contacts.data || []
-  const queryDigits = q.replace(/[^0-9]/g, '')
-  if (queryDigits.length >= 3) {
-    const { data: byArea } = await supabase.from('contacts').select('*').ilike('phone', `%${queryDigits.slice(0, 3)}%`).limit(50)
-    const seenContactIds = new Set(allContacts.map((c) => c.id))
-    for (const c of byArea || []) {
-      if (!seenContactIds.has(c.id) && phoneMatches(q, c.phone)) { seenContactIds.add(c.id); allContacts.push(c) }
-    }
-  }
-  // VIN suffix: fetch vehicles whose normalized VIN ends with the tail.
-  let vehicleRows = vehicles.data || []
-  if (vinTail8) {
-    const { data } = await supabase.from('vehicles').select('*').ilike('vin_normalized', `%${vinTail8}`).limit(20)
-    const seen = new Set(vehicleRows.map((v) => v.id))
-    for (const v of data || []) if (!seen.has(v.id)) vehicleRows.push(v)
-  }
-  // Tickets for the matched vehicles, plus tickets whose snapshot VIN matches
-  // (a bounded recent fetch, filtered client-side — shop-scale pragmatic).
-  const vehicleIds = new Set(vehicleRows.map((v) => v.id))
-  const ticketById = new Map()
-  const tickets = []
-  const pushTicket = (type, t, match) => {
-    if (!t || ticketById.has(`${type}:${t.id}`)) return
-    ticketById.set(`${type}:${t.id}`, true)
-    tickets.push({ type, ticket: t, customer: customerName(t), vin: ticketVin(t), salesperson: salespersonNames(t), match })
-  }
-  for (const t of quotes.data || []) pushTicket('quote', t, 'Number / PO')
-  for (const t of invoices.data || []) pushTicket('invoice', t, 'Number / PO')
-  // Previous invoice numbers (array column — PostgREST can't ilike an array,
-  // so scan the recent invoices client-side).
-  if (q) {
-    const { data: recentInv } = await invoicesRead().select('*').order('created_at', { ascending: false }).limit(200)
-    for (const t of recentInv || []) {
-      if ((t.previous_numbers || []).some((n) => String(n).toLowerCase().includes(lower))) pushTicket('invoice', t, 'Previous invoice number')
-      if (vinMatches(t.vehicle_snapshot?.vin)) pushTicket('invoice', t, 'VIN')
-      if (walkInMatches(t)) pushTicket('invoice', t, 'Walk-in name / phone')
-    }
-    const { data: recentQ } = await supabase.from('quotes').select('*').order('created_at', { ascending: false }).limit(200)
-    for (const t of recentQ || []) {
-      if (vinMatches(t.vehicle_snapshot?.vin)) pushTicket('quote', t, 'VIN')
-      if (walkInMatches(t)) pushTicket('quote', t, 'Walk-in name / phone')
-    }
-  }
-  // Line-item matches -> parent tickets.
-  const lineParentIds = { quote: new Set(), invoice: new Set() }
-  for (const l of qLines.data || []) lineParentIds.quote.add(l.quote_id)
-  for (const l of iLines.data || []) lineParentIds.invoice.add(l.invoice_id)
-  if (lineParentIds.quote.size) {
-    const { data } = await supabase.from('quotes').select('*').in('id', [...lineParentIds.quote])
-    for (const t of data || []) pushTicket('quote', t, 'Line item')
-  }
-  if (lineParentIds.invoice.size) {
-    const { data } = await invoicesRead().select('*').in('id', [...lineParentIds.invoice])
-    for (const t of data || []) pushTicket('invoice', t, 'Line item')
-  }
-  // Vehicle matches -> tickets for those vehicles.
-  if (vehicleIds.size) {
-    const { data: qByVeh } = await supabase.from('quotes').select('*').in('vehicle_id', [...vehicleIds])
-    for (const t of qByVeh || []) pushTicket('quote', t, 'VIN')
-    const { data: iByVeh } = await invoicesRead().select('*').in('vehicle_id', [...vehicleIds])
-    for (const t of iByVeh || []) pushTicket('invoice', t, 'VIN')
-  }
-  // Contact matches -> their customer's tickets.
-  const contactCustomerIds = new Set(allContacts.map((c) => c.customer_id))
-  if (contactCustomerIds.size) {
-    const { data: qByCust } = await supabase.from('quotes').select('*').in('customer_id', [...contactCustomerIds]).limit(20)
-    for (const t of qByCust || []) pushTicket('quote', t, 'Contact')
-    const { data: iByCust } = await invoicesRead().select('*').in('customer_id', [...contactCustomerIds]).limit(20)
-    for (const t of iByCust || []) pushTicket('invoice', t, 'Contact')
-  }
-  // Customer-name matches -> that customer's tickets and vehicles. This
-  // was missing: searching a customer showed the customer but none of
-  // their quotes, invoices, or vehicles.
-  const matchedCustomerIds = (customers.data || []).map((c) => c.id)
-  if (matchedCustomerIds.length) {
-    const { data: qByCust } = await supabase.from('quotes').select('*').in('customer_id', matchedCustomerIds).limit(20)
-    for (const t of qByCust || []) pushTicket('quote', t, 'Customer')
-    const { data: iByCust } = await invoicesRead().select('*').in('customer_id', matchedCustomerIds).limit(20)
-    for (const t of iByCust || []) pushTicket('invoice', t, 'Customer')
-    const { data: vByCust } = await supabase.from('vehicles').select('*').in('customer_id', matchedCustomerIds).limit(20)
-    const seenVeh = new Set(vehicleRows.map((v) => v.id))
-    for (const v of vByCust || []) if (!seenVeh.has(v.id)) vehicleRows.push(v)
-  }
-  // Salesperson-name matches -> that salesperson's tickets. Any of a
-  // ticket's salespeople counts. Best effort: pre-migration 018 the
-  // column doesn't exist yet, so the query fails and this match type is
-  // just skipped — the rest of the search still works.
-  if (matchedSalespersonIds.size) {
-    for (const spId of matchedSalespersonIds) {
-      try {
-        const { data: qBySp } = await supabase.from('quotes').select('*').contains('salesperson_ids', [spId])
-        for (const t of qBySp || []) pushTicket('quote', t, 'Salesperson')
-        const { data: iBySp } = await invoicesRead().select('*').contains('salesperson_ids', [spId])
-        for (const t of iBySp || []) pushTicket('invoice', t, 'Salesperson')
-      } catch { /* pre-migration: no salesperson_ids column yet */ }
-    }
-  }
-  return {
-    customers: customers.data || [],
-    contacts: allContacts,
-    vehicles: vehicleRows,
-    tickets: applyTicketFilters(tickets, filters),
-  }
+  return searchState(query, state, filters)
 }
 
-function applyTicketFilters(tickets, filters = {}) {
-  return (tickets || []).filter((r) => {
-    const t = r.ticket
-    if (filters.type && r.type !== filters.type) return false
-    if (filters.status && t.status !== filters.status) return false
-    if (filters.customerId === 'walk-in' && t.customer_id) return false
-    if (filters.customerId && filters.customerId !== 'walk-in' && t.customer_id !== filters.customerId) return false
-    if (filters.salespersonId && !(t.salesperson_ids || []).includes(filters.salespersonId)) return false
-    const d = ticketDateStr(t)
-    if (filters.from && d < filters.from) return false
-    if (filters.to && d > filters.to) return false
-    return true
-  })
-}
 
 // --- Public API -------------------------------------------------------------
 // --- Customer photos (mini-CRM) -------------------------------------------
@@ -1752,13 +1553,12 @@ const PHOTO_BUCKET = 'customer-photos'
 const MAX_PHOTO_BYTES = 5 * 1024 * 1024 // 5 MB per file
 
 async function sbListPhotos(customerId) {
-  const { data, error } = await supabase
+  const rows = await sbFetchAll(() => supabase
     .from('customer_photos')
     .select('*')
     .eq('customer_id', customerId)
     .order('created_at', { ascending: false })
-  if (error) throw error
-  const rows = data || []
+    .order('id', { ascending: true }))
   const withUrls = await Promise.all(rows.map(async (r) => {
     const { data: signed, error: signErr } = await supabase.storage
       .from(PHOTO_BUCKET)
@@ -1814,13 +1614,12 @@ async function sbDeletePhoto(photo) {
 // Dated running log on a customer record, newest first. The old single
 // customers.notes box was replaced by this log (migration 014).
 async function sbListNotes(customerId) {
-  const { data, error } = await supabase
+  return sbFetchAll(() => supabase
     .from('customer_notes')
     .select('*')
     .eq('customer_id', customerId)
     .order('created_at', { ascending: false })
-  if (error) throw error
-  return data || []
+    .order('id', { ascending: true }))
 }
 
 async function sbAddNote(customerId, body, userId) {
@@ -1976,13 +1775,12 @@ function localDeleteNote(noteId) {
 // Dated running log on a product/service record, newest first — same shape
 // and rules as customer notes. Any active user may add/delete a note.
 async function sbListProductNotes(productId) {
-  const { data, error } = await supabase
+  return sbFetchAll(() => supabase
     .from('product_notes')
     .select('*')
     .eq('product_id', productId)
     .order('created_at', { ascending: false })
-  if (error) throw error
-  return data || []
+    .order('id', { ascending: true }))
 }
 
 async function sbAddProductNote(productId, body, userId) {
@@ -2027,13 +1825,12 @@ function localDeleteProductNote(noteId) {
 const PRODUCT_PHOTO_BUCKET = 'product-photos'
 
 async function sbListProductPhotos(productId) {
-  const { data, error } = await supabase
+  const rows = await sbFetchAll(() => supabase
     .from('product_photos')
     .select('*')
     .eq('product_id', productId)
     .order('created_at', { ascending: false })
-  if (error) throw error
-  const rows = data || []
+    .order('id', { ascending: true }))
   const withUrls = await Promise.all(rows.map(async (r) => {
     const { data: signed, error: signErr } = await supabase.storage
       .from(PRODUCT_PHOTO_BUCKET)
@@ -2088,14 +1885,13 @@ async function sbDeleteProductPhoto(photo) {
 // Void are never touched by that logic. Record is any active user; delete
 // is Admin-only (enforced here AND by RLS).
 async function sbListPayments(invoiceId) {
-  const { data, error } = await supabase
+  return sbFetchAll(() => supabase
     .from('invoice_payments')
     .select('*')
     .eq('invoice_id', invoiceId)
     .order('payment_date', { ascending: false })
     .order('created_at', { ascending: false })
-  if (error) throw error
-  return data || []
+    .order('id', { ascending: true }))
 }
 
 // Every payment in the system, newest first — the Admin Payments tab
@@ -2103,26 +1899,30 @@ async function sbListPayments(invoiceId) {
 // the "invoice_payments read active" policy (016) already lets any
 // active user select the whole table, and the tab itself is Admin-only.
 async function sbListAllPayments() {
-  const { data, error } = await supabase
+  return sbFetchAll(() => supabase
     .from('invoice_payments')
     .select('*')
     .order('payment_date', { ascending: false })
     .order('created_at', { ascending: false })
-  if (error) throw error
-  return data || []
+    .order('id', { ascending: true }))
 }
 
-// Which invoices have at least one payment — one query for the Invoices
-// list "Deposit due" pill. Returns the raw rows (invoice_id only is
-// enough for the pill); callers aggregate.
+// Which invoices have at least one payment — for the Invoices list
+// "Deposit due" pill and paid totals. The id list is chunked (a GET
+// URL carrying thousands of UUIDs hits length limits) and each chunk
+// pages past the 1,000-row cap (H-27).
 async function sbListPaymentsForInvoices(invoiceIds) {
   if (!invoiceIds?.length) return []
-  const { data, error } = await supabase
-    .from('invoice_payments')
-    .select('invoice_id')
-    .in('invoice_id', invoiceIds)
-  if (error) throw error
-  return data || []
+  const rows = []
+  for (let i = 0; i < invoiceIds.length; i += 200) {
+    const chunk = invoiceIds.slice(i, i + 200)
+    rows.push(...await sbFetchAll(() => supabase
+      .from('invoice_payments')
+      .select('invoice_id, amount')
+      .in('invoice_id', chunk)
+      .order('id', { ascending: true })))
+  }
+  return rows
 }
 
 // Re-read the invoice + its payments and write back the derived balance
@@ -2142,12 +1942,12 @@ async function sbRecomputeInvoiceBalance(invoiceId) {
       .eq('id', invoiceId)
       .single()
     if (invErr) throw invErr
-    const { data: pays, error: payErr } = await supabase
+    const pays = await sbFetchAll(() => supabase
       .from('invoice_payments')
       .select('amount')
       .eq('invoice_id', invoiceId)
-    if (payErr) throw payErr
-    const paid = roundCents((pays || []).reduce((s, p) => s + (Number(p.amount) || 0), 0))
+      .order('id', { ascending: true }))
+    const paid = roundCents(pays.reduce((s, p) => s + (Number(p.amount) || 0), 0))
     // `billed` is whether the invoice has a billing date — a Partially Paid
     // invoice whose last payment is deleted goes back to Billed if it was
     // billed, Issued if it was not.
@@ -2269,7 +2069,7 @@ function localListPaymentsForInvoices(invoiceIds) {
   const set = new Set(invoiceIds)
   return lsRead(LS_INVOICE_PAYMENTS, [])
     .filter((p) => set.has(p.invoice_id))
-    .map((p) => ({ invoice_id: p.invoice_id }))
+    .map((p) => ({ invoice_id: p.invoice_id, amount: p.amount }))
 }
 
 function localRecomputeInvoiceBalance(invoiceId) {
@@ -2469,13 +2269,12 @@ async function sbReceiveCustomerPayment(customerId, fields, allocations, userId)
 
 async function sbListCustomerCredits(customerId) {
   try {
-    const { data, error } = await supabase
+    return await sbFetchAll(() => supabase
       .from('customer_credits')
       .select('*')
       .eq('customer_id', customerId)
       .order('created_at', { ascending: true })
-    if (error) throw error
-    return data || []
+      .order('id', { ascending: true }))
   } catch (err) {
     if (isNotReadyError(err)) throw notReadyError(AR_NOT_READY)
     throw err
@@ -2674,15 +2473,17 @@ async function sbVoidCredit(creditId) {
 // run yet) so the Payments tab works exactly as before.
 async function sbListCreditRefunds(customerId) {
   try {
-    let query = supabase
-      .from('credit_refunds')
-      .select('*, customer_credits!inner(customer_id)')
-      .order('refund_date', { ascending: false })
-      .order('created_at', { ascending: false })
-    if (customerId) query = query.eq('customer_credits.customer_id', customerId)
-    const { data, error } = await query
-    if (error) throw error
-    return (data || []).map((r) => {
+    const data = await sbFetchAll(() => {
+      let query = supabase
+        .from('credit_refunds')
+        .select('*, customer_credits!inner(customer_id)')
+        .order('refund_date', { ascending: false })
+        .order('created_at', { ascending: false })
+        .order('id', { ascending: true })
+      if (customerId) query = query.eq('customer_credits.customer_id', customerId)
+      return query
+    })
+    return data.map((r) => {
       const { customer_credits, ...rest } = r
       return { ...rest, customer_id: customer_credits?.customer_id || null }
     })
@@ -2700,12 +2501,11 @@ async function sbListCreditRefunds(customerId) {
 // being absent; fails soft to empty pre-028 like refunds.
 async function sbListAllCredits() {
   try {
-    const { data, error } = await supabase
+    return await sbFetchAll(() => supabase
       .from('customer_credits')
       .select('*')
       .order('created_at', { ascending: true })
-    if (error) throw error
-    return data || []
+      .order('id', { ascending: true }))
   } catch (err) {
     if (isNotReadyError(err)) return []
     throw err
@@ -2963,12 +2763,12 @@ function validateBill(bill) {
 
 async function sbListVendors() {
   try {
-    const { data, error } = await supabase.from('vendors').select('*')
-    if (error) throw error
+    const data = await sbFetchAll(() => supabase.from('vendors').select('*')
+      .order('id', { ascending: true }))
     // Sorted here, not in the query: pre-migration the scaffolding table
     // has `name` instead of `company`, and ordering by a missing column
     // would error the whole tab instead of loading empty.
-    return (data || []).sort((a, b) => String(a.company || a.name || '').localeCompare(String(b.company || b.name || '')))
+    return data.sort((a, b) => String(a.company || a.name || '').localeCompare(String(b.company || b.name || '')))
   } catch (err) {
     if (isNotReadyError(err)) throw notReadyError(AP_NOT_READY)
     throw err
@@ -3023,9 +2823,8 @@ async function sbDeleteVendor(id) {
 
 async function sbListBills() {
   try {
-    const { data, error } = await supabase.from('vendor_bills').select('*')
-    if (error) throw error
-    return data || []
+    return await sbFetchAll(() => supabase.from('vendor_bills').select('*')
+      .order('id', { ascending: true }))
   } catch (err) {
     if (isNotReadyError(err)) throw notReadyError(AP_NOT_READY)
     throw err
@@ -3044,12 +2843,12 @@ async function sbRecomputeBillBalance(billId) {
       .eq('id', billId)
       .single()
     if (billErr) throw billErr
-    const { data: pays, error: payErr } = await supabase
+    const pays = await sbFetchAll(() => supabase
       .from('bill_payments')
       .select('amount')
       .eq('bill_id', billId)
-    if (payErr) throw payErr
-    const paid = roundCents((pays || []).reduce((s, p) => s + (Number(p.amount) || 0), 0))
+      .order('id', { ascending: true }))
+    const paid = roundCents(pays.reduce((s, p) => s + (Number(p.amount) || 0), 0))
     const derived = deriveBillBalance(bill.amount, paid, bill.status)
     const { data: updated, error: updErr } = await supabase
       .from('vendor_bills')
@@ -3141,14 +2940,13 @@ async function sbDeleteBill(id) {
 
 async function sbListBillPayments(billId) {
   try {
-    const { data, error } = await supabase
+    return await sbFetchAll(() => supabase
       .from('bill_payments')
       .select('*')
       .eq('bill_id', billId)
       .order('payment_date', { ascending: false })
       .order('created_at', { ascending: false })
-    if (error) throw error
-    return data || []
+      .order('id', { ascending: true }))
   } catch (err) {
     if (isNotReadyError(err)) throw notReadyError(AP_NOT_READY)
     throw err
@@ -3160,13 +2958,12 @@ async function sbListBillPayments(billId) {
 // vendor. Admin-only tab, Admin-only table.
 async function sbListAllBillPayments() {
   try {
-    const { data, error } = await supabase
+    return await sbFetchAll(() => supabase
       .from('bill_payments')
       .select('*')
       .order('payment_date', { ascending: false })
       .order('created_at', { ascending: false })
-    if (error) throw error
-    return data || []
+      .order('id', { ascending: true }))
   } catch (err) {
     if (isNotReadyError(err)) throw notReadyError(AP_NOT_READY)
     throw err
@@ -3398,12 +3195,13 @@ async function sbImportOpenInvoicesLegacy(rows, userId) {
   const results = []
   // Numbers already on file (current + previous), checked once up front
   // and extended as rows import, so duplicates inside the file itself
-  // are caught too.
-  const { data: existing, error: exErr } = await supabase
+  // are caught too. Paginated (H-27) — past 1,000 invoices the
+  // duplicate check would silently miss numbers.
+  const existing = await sbFetchAll(() => supabase
     .from('invoices').select('number, previous_numbers')
-  if (exErr) throw exErr
+    .order('id', { ascending: true }))
   const taken = new Set()
-  for (const inv of existing || []) {
+  for (const inv of existing) {
     taken.add(String(inv.number || '').trim().toLowerCase())
     for (const n of inv.previous_numbers || []) taken.add(String(n || '').trim().toLowerCase())
   }
@@ -3443,8 +3241,8 @@ async function sbImportOpenInvoicesLegacy(rows, userId) {
       // Snapshot built the same way a normal ticket save builds it.
       const [{ data: cust }, { data: contacts }, { data: addresses }] = await Promise.all([
         supabase.from('customers').select('*').eq('id', customerId).single(),
-        supabase.from('contacts').select('*').eq('customer_id', customerId),
-        supabase.from('customer_addresses').select('*').eq('customer_id', customerId),
+        sbFetchAll(() => supabase.from('contacts').select('*').eq('customer_id', customerId).order('id', { ascending: true })).then((data) => ({ data })),
+        sbFetchAll(() => supabase.from('customer_addresses').select('*').eq('customer_id', customerId).order('id', { ascending: true })).then((data) => ({ data })),
       ])
       const amount = roundCents(Number(row.amount) || 0)
       const balance = roundCents(Number(row.balance) || 0)
@@ -3517,11 +3315,11 @@ async function sbImportOpenInvoicesLegacy(rows, userId) {
 // (PGRST202) the whole import falls back to the legacy rollback path.
 async function sbImportOpenInvoices(rows, userId) {
   const results = []
-  const { data: existing, error: exErr } = await supabase
+  const existing = await sbFetchAll(() => supabase
     .from('invoices').select('number, previous_numbers')
-  if (exErr) throw exErr
+    .order('id', { ascending: true }))
   const taken = new Set()
-  for (const inv of existing || []) {
+  for (const inv of existing) {
     taken.add(String(inv.number || '').trim().toLowerCase())
     for (const n of inv.previous_numbers || []) taken.add(String(n || '').trim().toLowerCase())
   }
@@ -3555,8 +3353,8 @@ async function sbImportOpenInvoices(rows, userId) {
       if (customerId && !snapshot) {
         const [{ data: cust }, { data: contacts }, { data: addresses }] = await Promise.all([
           supabase.from('customers').select('*').eq('id', customerId).single(),
-          supabase.from('contacts').select('*').eq('customer_id', customerId),
-          supabase.from('customer_addresses').select('*').eq('customer_id', customerId),
+          sbFetchAll(() => supabase.from('contacts').select('*').eq('customer_id', customerId).order('id', { ascending: true })).then((data) => ({ data })),
+          sbFetchAll(() => supabase.from('customer_addresses').select('*').eq('customer_id', customerId).order('id', { ascending: true })).then((data) => ({ data })),
         ])
         snapshot = customerSnapshot(cust, contacts || [], addresses || [])
       }
@@ -3876,9 +3674,9 @@ async function sbVoidInvoiceLegacy(invoice, reason, userId) {
   const { data: current, error: curErr } = await invoicesRead().select('*').eq('id', invoice.id).single()
   if (curErr) throw curErr
   if (current.status === 'Void') return { invoice: current, credits: [], paidMoved: 0 }
-  const { data: payments, error: payErr } = await supabase
+  const payments = await sbFetchAll(() => supabase
     .from('invoice_payments').select('*').eq('invoice_id', invoice.id)
-  if (payErr) throw payErr
+    .order('id', { ascending: true }))
   const paid = assertVoidable(current, payments)
   let credits = []
   if (paid > 0) {

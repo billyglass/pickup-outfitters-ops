@@ -15,13 +15,15 @@ import CollapsibleCard from './CollapsibleCard.jsx'
 // paid, Partially Paid with a prior-payments row when part was already
 // collected — so Receivables and aging tie to tickets, never to a lump
 // balance. Preview first: every row is Ready, Customer not found
-// (Skip / Create customer), Duplicate invoice number, or Bad row, and
-// nothing imports until the Admin confirms. Re-importing the same file
-// imports nothing twice (duplicate numbers are skipped).
+// (Skip / Create customer), Several customers match (explicit pick —
+// H-22, never a silent first match), Duplicate invoice number, or Bad
+// row, and nothing imports until the Admin confirms. Re-importing the
+// same file imports nothing twice (duplicate numbers are skipped).
 export default function ImportOpenBalances({ customers, contacts, invoices, userId, onImported }) {
-  const [rows, setRows] = useState([]) // { invoice, customer, status, problem }
+  const [rows, setRows] = useState([]) // { invoice, customer, candidates, status, problem }
   const [selected, setSelected] = useState({})
   const [createChoice, setCreateChoice] = useState({}) // row index -> bool
+  const [pickChoice, setPickChoice] = useState({}) // ambiguous row index -> customer id
   const [excludedNote, setExcludedNote] = useState('')
   const [error, setError] = useState('')
   const [summary, setSummary] = useState('')
@@ -66,12 +68,18 @@ export default function ImportOpenBalances({ customers, contacts, invoices, user
         continue
       }
       seenNumbers.add(numberKey)
-      const customer = matchImportCustomer(invoice.customerName, customers, contacts)
+      // H-22: a name matching several customers is ambiguous — the
+      // preview forces an explicit pick instead of silently taking
+      // the first, which would land the receivable on the wrong record.
+      const { customer, candidates } = matchImportCustomer(invoice.customerName, customers, contacts)
       preview.push({
-        status: customer ? 'ready' : 'unmatched',
-        problem: customer ? '' : 'Customer not found',
+        status: customer ? 'ready' : candidates.length ? 'ambiguous' : 'unmatched',
+        problem: customer ? '' : candidates.length
+          ? `${candidates.length} customers match this name — pick which one`
+          : 'Customer not found',
         invoice,
         customer,
+        candidates,
       })
     }
     setRows(preview)
@@ -82,13 +90,26 @@ export default function ImportOpenBalances({ customers, contacts, invoices, user
     preview.forEach((r, i) => { sel[i] = r.status === 'ready' })
     setSelected(sel)
     setCreateChoice({})
+    setPickChoice({})
     if (!preview.length) {
       setError('No open-invoice rows were found. If this is a QuickBooks aging export, make sure it includes invoice rows with an Open Balance column.')
     }
   }
 
+  // The customer a row will import against: the single match, or the
+  // Admin's explicit pick on an ambiguous row (H-22).
+  function effectiveCustomer(r, i) {
+    if (r.customer) return r.customer
+    if (r.status === 'ambiguous' && pickChoice[i]) {
+      return (r.candidates || []).find((c) => c.id === pickChoice[i]) || null
+    }
+    return null
+  }
+
   function rowImportable(r, i) {
-    return r.status === 'ready' || (r.status === 'unmatched' && createChoice[i])
+    return r.status === 'ready' ||
+      (r.status === 'unmatched' && createChoice[i]) ||
+      (r.status === 'ambiguous' && !!effectiveCustomer(r, i))
   }
 
   async function doImport() {
@@ -102,11 +123,12 @@ export default function ImportOpenBalances({ customers, contacts, invoices, user
     setBusy(true)
     setError('')
     try {
-      const prepared = chosen.map(({ r }) => {
-        const derived = deriveImportedInvoice(r.invoice, r.customer)
+      const prepared = chosen.map(({ r, i }) => {
+        const customer = effectiveCustomer(r, i)
+        const derived = deriveImportedInvoice(r.invoice, customer)
         return {
-          customer_id: r.customer?.id || null,
-          createCustomer: r.customer ? null : {
+          customer_id: customer?.id || null,
+          createCustomer: customer ? null : {
             company: r.invoice.customerName,
             payment_terms: derived.payment_terms,
           },
@@ -141,6 +163,17 @@ export default function ImportOpenBalances({ customers, contacts, invoices, user
     } finally {
       setBusy(false)
     }
+  }
+
+  // Distinguishing label for an ambiguous-match candidate: duplicate
+  // companies share a name, so show type, terms, and a contact.
+  function candidateLabel(c) {
+    const contact = (contacts || []).find((ct) => ct.customer_id === c.id && (ct.name || ct.phone || ct.email))
+    const bits = [c.customer_type || 'Retail', c.payment_terms || 'COD']
+    if (contact?.name) bits.push(contact.name)
+    if (contact?.phone) bits.push(contact.phone)
+    else if (contact?.email) bits.push(contact.email)
+    return `${c.company} — ${bits.join(' · ')}`
   }
 
   const selectedCount = rows.filter((r, i) => selected[i] && rowImportable(r, i)).length
@@ -203,7 +236,7 @@ export default function ImportOpenBalances({ customers, contacts, invoices, user
               <tbody>
                 {rows.map((r, i) => {
                   const importable = rowImportable(r, i)
-                  const derived = r.invoice ? deriveImportedInvoice(r.invoice, r.customer) : null
+                  const derived = r.invoice ? deriveImportedInvoice(r.invoice, effectiveCustomer(r, i)) : null
                   return (
                     <tr key={i}>
                       <td>
@@ -233,6 +266,24 @@ export default function ImportOpenBalances({ customers, contacts, invoices, user
                             </select>
                           </div>
                         )}
+                        {r.status === 'ambiguous' && (
+                          <div>
+                            <select
+                              value={pickChoice[i] || ''}
+                              onChange={(e) => {
+                                const id = e.target.value
+                                setPickChoice({ ...pickChoice, [i]: id })
+                                setSelected({ ...selected, [i]: !!id })
+                              }}
+                              aria-label={`${r.candidates.length} customers match ${r.invoice.customerName} — pick which one, or skip`}
+                            >
+                              <option value="">Skip — {r.candidates.length} customers match this name</option>
+                              {r.candidates.map((c) => (
+                                <option key={c.id} value={c.id}>{candidateLabel(c)}</option>
+                              ))}
+                            </select>
+                          </div>
+                        )}
                       </td>
                       <td>{r.invoice?.number || '—'}</td>
                       <td>{r.invoice ? fmtDate(r.invoice.date) : ''}</td>
@@ -243,6 +294,9 @@ export default function ImportOpenBalances({ customers, contacts, invoices, user
                         {r.status === 'ready' && <span className="pill">Ready — {derived.status}</span>}
                         {r.status === 'unmatched' && (
                           <span className="pill">⚠ Customer not found{createChoice[i] ? ' — will create' : ''}</span>
+                        )}
+                        {r.status === 'ambiguous' && (
+                          <span className="pill">⚠ {r.problem}{effectiveCustomer(r, i) ? ` — ${derived.status}` : ''}</span>
                         )}
                         {r.status === 'duplicate' && <span className="pill">⚠ Duplicate invoice number — skipped</span>}
                         {r.status === 'bad' && <span className="pill">⚠ Bad row: {r.problem}</span>}

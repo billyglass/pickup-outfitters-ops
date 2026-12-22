@@ -1,5 +1,6 @@
 import { useState } from 'react'
-import { parseCsv, rowsToObjects, downloadQbTemplate, QB_TEMPLATE_HEADERS, normalizePhone } from '../lib/csv.js'
+import { parseCsv, rowsToObjects, downloadQbTemplate, QB_TEMPLATE_HEADERS } from '../lib/csv.js'
+import { customerImportDuplicateReason } from '../lib/imports.js'
 import { store } from '../lib/store.js'
 import CollapsibleCard from './CollapsibleCard.jsx'
 
@@ -15,21 +16,13 @@ export default function ImportCustomers({ existingCustomers, existingContacts, u
   const [busy, setBusy] = useState(false)
   const [fileName, setFileName] = useState('')
 
-  function isDuplicate(row) {
-    const company = String(row.Company || '').trim().toLowerCase()
-    if (!company) return 'Missing company name'
-    if (existingCustomers.some((c) => String(c.company || '').trim().toLowerCase() === company)) {
-      return 'Same company already exists'
-    }
-    const phone = normalizePhone(row.Phone || '')
-    const email = String(row.Email || '').trim().toLowerCase()
-    if (phone && existingContacts.some((c) => normalizePhone(c.phone || '') === phone && phone.length >= 7)) {
-      return 'Same phone already on file'
-    }
-    if (email && existingContacts.some((c) => String(c.email || '').trim().toLowerCase() === email)) {
-      return 'Same email already on file'
-    }
-    return ''
+  // Duplicate = same company/phone/email as an existing record OR as
+  // an earlier row in this same file (H-21 — two identical Company
+  // rows used to both show OK and both import).
+  function isDuplicate(row, index, allRows) {
+    return customerImportDuplicateReason(
+      row, existingCustomers, existingContacts, (allRows || rows).slice(0, index)
+    )
   }
 
   async function onFile(e) {
@@ -49,7 +42,7 @@ export default function ImportCustomers({ existingCustomers, existingContacts, u
     setRows(withCompany)
     const sel = {}
     withCompany.forEach((r, i) => {
-      sel[i] = !isDuplicate(r)
+      sel[i] = !isDuplicate(r, i, withCompany)
     })
     setSelected(sel)
   }
@@ -110,7 +103,7 @@ export default function ImportCustomers({ existingCustomers, existingContacts, u
               </thead>
               <tbody>
                 {rows.map((r, i) => {
-                  const dup = isDuplicate(r)
+                  const dup = isDuplicate(r, i)
                   return (
                     <tr key={i}>
                       <td>

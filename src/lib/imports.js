@@ -6,6 +6,7 @@
 // functions only — the store layer (Supabase + local) and the components
 // share this validation/matching math so it can never drift.
 import { roundCents, termsDays } from './tickets.js'
+import { normalizePhone } from './csv.js'
 
 // --- Header mapping --------------------------------------------------------
 // Headers are matched ignoring case, spaces, and punctuation, so
@@ -44,6 +45,27 @@ export function importHasColumn(rows, aliases, field) {
   return (rows || []).some((row) =>
     Object.keys(row || {}).some((k) => wanted.has(normalizeHeader(k)))
   )
+}
+
+// Strict single-field resolution (bug hunt H-23): the FIRST alias column
+// present in the row wins outright — a blank cell in it does NOT fall
+// through to a later alias. QuickBooks AR Aging exports carry Amount /
+// Open Balance / Balance (running total); with mapImportRow's
+// first-non-blank rule, a blank Open Balance silently imported the
+// running Balance as the open balance. Returns { present, value }.
+export function mapImportFieldStrict(row, aliases, field) {
+  const byNormalized = {}
+  for (const [key, value] of Object.entries(row || {})) {
+    const n = normalizeHeader(key)
+    if (n && !(n in byNormalized)) byNormalized[n] = value
+  }
+  for (const name of aliases[field] || []) {
+    const n = normalizeHeader(name)
+    if (n in byNormalized) {
+      return { present: true, value: String(byNormalized[n] ?? '').trim() }
+    }
+  }
+  return { present: false, value: '' }
 }
 
 // --- Cell parsing ----------------------------------------------------------
@@ -218,8 +240,17 @@ export function normalizeOpenInvoiceRow(row, { balanceColumnPresent = true } = {
   if (!balanceColumnPresent) {
     balance = amount
   } else {
-    balance = parseImportAmount(f.balance)
-    if (balance == null) return { error: `Bad open balance "${f.balance || ''}"` }
+    // H-23: strict — a present-but-blank Open Balance is a bad row,
+    // never the running "Balance" column further down the alias list.
+    const strict = mapImportFieldStrict(row, OPEN_BALANCE_HEADER_ALIASES, 'balance')
+    balance = parseImportAmount(strict.value)
+    if (balance == null) {
+      return {
+        error: strict.value
+          ? `Bad open balance "${strict.value}"`
+          : 'Open Balance is blank — fill it in, or remove the Open Balance column if the full amount is owed',
+      }
+    }
   }
   if (!(balance > 0)) return { error: 'Open balance must be greater than $0 (already paid invoices are not imported)' }
   if (balance > amount) return { error: 'Open balance is more than the invoice amount' }
@@ -246,16 +277,27 @@ export function normalizeOpenInvoiceRow(row, { balanceColumnPresent = true } = {
 // sometimes carry the person, not the company) — both case-insensitive
 // exact matches, never fuzzy. A wrong match puts a receivable on the
 // wrong customer; an unmatched row is a visible choice in the preview.
+//
+// Bug hunt H-22: when the name matches MORE THAN ONE customer (duplicate
+// companies, or the same contact name on two companies) the match is
+// ambiguous — never silently pick the first. Returns
+// { customer, candidates }: exactly one of customer (single match) or
+// candidates (2+, preview forces an explicit pick) or neither (no match).
 export function matchImportCustomer(customerName, customers, contacts) {
   const key = nameKey(customerName)
-  if (!key) return null
-  const byCompany = (customers || []).find((c) => nameKey(c.company) === key)
-  if (byCompany) return byCompany
-  const contact = (contacts || []).find((c) => nameKey(c.name) === key)
-  if (contact) {
-    return (customers || []).find((c) => c.id === contact.customer_id) || null
-  }
-  return null
+  if (!key) return { customer: null, candidates: [] }
+  const byCompany = (customers || []).filter((c) => nameKey(c.company) === key)
+  if (byCompany.length === 1) return { customer: byCompany[0], candidates: [] }
+  if (byCompany.length > 1) return { customer: null, candidates: byCompany }
+  const contactCustomerIds = [...new Set(
+    (contacts || []).filter((c) => nameKey(c.name) === key).map((c) => c.customer_id)
+  )]
+  const byContact = contactCustomerIds
+    .map((id) => (customers || []).find((c) => c.id === id))
+    .filter(Boolean)
+  if (byContact.length === 1) return { customer: byContact[0], candidates: [] }
+  if (byContact.length > 1) return { customer: null, candidates: byContact }
+  return { customer: null, candidates: [] }
 }
 
 // A number is taken if any invoice carries it now OR carried it before
@@ -297,4 +339,37 @@ export function deriveImportedInvoice(invoice, customer) {
     issue_date: invoice.date,
     due_date,
   }
+}
+
+// --- Customer import -------------------------------------------------------
+// Duplicate check for the QuickBooks customer CSV preview (template
+// headers Company / Phone / Email). Same company, same phone, or same
+// email as an existing customer/contact is flagged — and so is a repeat
+// of an EARLIER row in the same file (bug hunt H-21: two identical
+// Company rows both showed "OK" and both imported, splitting
+// receivables and feeding the H-22 ambiguity). Flagged rows are
+// unchecked by default, never imported silently; re-checking one is
+// the Admin's explicit choice, same as an existing-record duplicate.
+export function customerImportDuplicateReason(row, existingCustomers, existingContacts, earlierRows = []) {
+  const company = nameKey(row?.Company)
+  if (!company) return 'Missing company name'
+  if ((existingCustomers || []).some((c) => nameKey(c.company) === company)) {
+    return 'Same company already exists'
+  }
+  const phone = normalizePhone(row?.Phone || '')
+  const email = nameKey(row?.Email)
+  const phoneOnFile = phone.length >= 7 &&
+    (existingContacts || []).some((c) => normalizePhone(c.phone || '') === phone)
+  if (phoneOnFile) return 'Same phone already on file'
+  if (email && (existingContacts || []).some((c) => nameKey(c.email) === email)) {
+    return 'Same email already on file'
+  }
+  for (const earlier of earlierRows || []) {
+    if (nameKey(earlier?.Company) === company) return 'Listed twice in this file (same company)'
+    if (phone.length >= 7 && normalizePhone(earlier?.Phone || '') === phone) {
+      return 'Listed twice in this file (same phone)'
+    }
+    if (email && nameKey(earlier?.Email) === email) return 'Listed twice in this file (same email)'
+  }
+  return ''
 }

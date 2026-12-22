@@ -98,7 +98,9 @@ Notes:
 A row is flagged in the preview if:
 - the Company name already exists (case-insensitive), or
 - the phone number already exists on a contact, or
-- the email address already exists on a contact.
+- the email address already exists on a contact, or
+- the same company, phone, or email already appeared on an earlier
+  row of this same file ("Listed twice in this file").
 
 Flagged rows are **unchecked by default**. You can still check one and
 import it if it is genuinely a second location / second contact — the
@@ -171,12 +173,19 @@ QBO's columns are recognized as-is:
 - **Ready** — customer matched; checked for import.
 - **Customer not found** — choose **Skip** (default) or **Create
   customer** (Retail, terms from the row or Net 30) per row.
+- **Several customers match** — the name matches more than one
+  customer record (duplicate companies, or the same contact name on
+  two companies). Pick which customer the invoice belongs to, or
+  Skip (default). The import never guesses — a wrong pick would put
+  the receivable on the wrong customer.
 - **Duplicate invoice number** — that number is already on an invoice
   here (or was, before a renumber); skipped. This is what makes
   re-importing the same file safe.
 - **Bad row** — missing customer/number, unparseable date or amount,
-  open balance over the invoice amount, or open balance $0. Fix it in
-  QuickBooks or the spreadsheet and re-upload.
+  a blank Open Balance cell (the running "Balance" column in an aging
+  export is never substituted), open balance over the invoice amount,
+  or open balance $0. Fix it in QuickBooks or the spreadsheet and
+  re-upload.
 
 After import, the summary shows how many invoices and how much open
 balance came in; the invoices appear in Invoices, Receivables, and

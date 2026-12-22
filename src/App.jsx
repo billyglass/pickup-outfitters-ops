@@ -30,6 +30,11 @@ import Reports from './components/Reports.jsx'
 import EndOfDay from './components/EndOfDay.jsx'
 import CollapsibleCard, { useCollapsed, CollapseButton } from './components/CollapsibleCard.jsx'
 
+// Search returns every match (H-25 — no silent 20-row truncation);
+// rendering is capped per group with an honest "showing X of Y" so a
+// fleet customer with hundreds of tickets stays usable.
+const SEARCH_RENDER_CAP = 100
+
 const TABS = [
   { id: 'dashboard', label: 'Dashboard' },
   { id: 'customers', label: 'Customers' },
@@ -704,7 +709,10 @@ export default function App() {
           <div className="result-group">
             <h3>Tickets ({(searchResults.tickets || []).length})</h3>
             {(searchResults.tickets || []).length === 0 && <p className="muted">No quotes or invoices matched.</p>}
-            {(searchResults.tickets || []).map((r) => (
+            {(searchResults.tickets || []).length > SEARCH_RENDER_CAP && (
+              <p className="muted small">Showing the {SEARCH_RENDER_CAP} newest of {(searchResults.tickets || []).length} — narrow the search or use the filters to see the rest.</p>
+            )}
+            {(searchResults.tickets || []).slice(0, SEARCH_RENDER_CAP).map((r) => (
               <div key={`${r.type}-${r.ticket.id}`} className="result-row">
                 <div>
                   <div className="result-title"><strong>{r.ticket.number}</strong> <span className="pill">{r.type === 'quote' ? 'Quote' : 'Invoice'}</span> <span className="pill">{displayInvoiceStatus(r.ticket.status)}</span></div>
@@ -729,7 +737,10 @@ export default function App() {
           <div className="result-group">
             <h3>Customers ({searchResults.customers.length})</h3>
             {searchResults.customers.length === 0 && <p className="muted">No customers matched.</p>}
-            {searchResults.customers.map((c) => (
+            {searchResults.customers.length > SEARCH_RENDER_CAP && (
+              <p className="muted small">Showing {SEARCH_RENDER_CAP} of {searchResults.customers.length} — narrow the search to see the rest.</p>
+            )}
+            {searchResults.customers.slice(0, SEARCH_RENDER_CAP).map((c) => (
               <div key={c.id} className="result-row">
                 <div>
                   <div className="result-title"><strong>{c.company}</strong> <span className="pill">{customerTypeOf(c)}</span></div>
@@ -742,7 +753,10 @@ export default function App() {
           <div className="result-group">
             <h3>Vehicles ({searchResults.vehicles.length})</h3>
             {searchResults.vehicles.length === 0 && <p className="muted">No vehicles matched. Try the full VIN, or just the last 6 or 8 characters.</p>}
-            {searchResults.vehicles.map((v) => (
+            {searchResults.vehicles.length > SEARCH_RENDER_CAP && (
+              <p className="muted small">Showing {SEARCH_RENDER_CAP} of {searchResults.vehicles.length} — narrow the search to see the rest.</p>
+            )}
+            {searchResults.vehicles.slice(0, SEARCH_RENDER_CAP).map((v) => (
               <div key={v.id} className="result-row">
                 <div>
                   <div className="result-title"><strong>{v.year || ''} {v.make || ''} {v.model || ''}{v.bed_size ? ` · ${v.bed_size}` : ''}</strong>{v.fleet_unit ? <span className="pill">Unit {v.fleet_unit}</span> : ''}{v.color ? <span className="pill">{v.color}</span> : ''}</div>
